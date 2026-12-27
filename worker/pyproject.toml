@@ -1,0 +1,40 @@
+[project]
+name = "worker"
+version = "0.1.0"
+description = "Add your description here"
+authors = [
+    { name = "Jose Fernandes", email = "zepedrofernandessampaio@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "hdbscan>=0.8.44",
+    "insightface>=2.2",
+    "onnxruntime-gpu>=1.21.0,<1.27",
+    "rapidocr>=3.10.1",
+    "shazamio>=0.9.0",
+    "shazamio-core>=2.0.0",
+    "torch>=2.11.0",
+]
+
+[tool.uv]
+exclude-dependencies = ["onnxruntime"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[project.scripts]
+worker = "worker:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
