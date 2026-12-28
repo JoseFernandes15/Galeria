@@ -2,6 +2,7 @@ pub mod db;
 pub mod fs;
 pub mod media;
 mod player;
+pub mod search;
 
 use player::poc::{self, PocPlayerManager};
 use tauri::Manager;

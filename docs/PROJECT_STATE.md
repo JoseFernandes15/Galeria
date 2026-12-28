@@ -37,6 +37,7 @@
 - `node_modules/`
 - `docs/` — `DESIGN.md`, `PLAN.md`, `PROJECT_STATE.md`, `SPEC.md`
 - `public/` — `tauri.svg`, `vite.svg`
+- `scripts/` — `export_siglip2_text_onnx.py`
 - `src/` — `App.css`, `App.tsx`, `main.tsx`, `vite-env.d.ts`, `assets/react.svg`, `poc/PlayerPoc.tsx`
 - `src-tauri/`
   - `.gitignore`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `tauri.conf.json`
@@ -44,14 +45,14 @@
   - `capabilities/` — `default.json`
   - `gen/schemas/` — `acl-manifests.json`, `capabilities.json`, `desktop-schema.json`, `windows-schema.json`
   - `icons/` (ícones da aplicação)
-  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `fs/hasher.rs`, `fs/mod.rs`, `fs/reconcile.rs`, `fs/scanner.rs`, `fs/volume.rs`, `media/delete.rs`, `media/export.rs`, `media/mod.rs`, `media/thumbs.rs`, `player/mod.rs`, `player/poc.rs`
+  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `fs/hasher.rs`, `fs/mod.rs`, `fs/reconcile.rs`, `fs/scanner.rs`, `fs/volume.rs`, `media/delete.rs`, `media/export.rs`, `media/mod.rs`, `media/thumbs.rs`, `player/mod.rs`, `player/poc.rs`, `search/fts.rs`, `search/mod.rs`, `search/query.rs`, `search/siglip_text.rs`, `search/vector.rs`
   - `target/`
 - `worker/`
   - `.python-version`, `pyproject.toml`, `uv.lock`
   - `.venv/`
   - `src/worker/` — `__init__.py`
   - `tests/` (vazia)
-- Nota: `scripts/` (Parte 17) e `dist-ssr/` não existem neste momento.
+- Nota: `scripts/bundle-portable.ps1`, `scripts/smoke-check.ps1` (Parte 17) e `dist-ssr/` não existem neste momento.
 
 ## 4. Contratos e ficheiros já implementados
 
@@ -88,7 +89,21 @@
   - `src-tauri/src/media/delete.rs`: `DeleteGuard` (`Arc<AtomicBool>`), `TrashBackend`, `SystemTrashBackend` (exclusivamente `trash::delete`, sem `remove_file`/`remove_dir_all` nem fallback permanente), `DeletePreviewItem`, `DeletePreview`, `DeleteItemFailure`, `DeleteReport`, `preview_delete_media` (deteção de grupos de duplicados exatos por `blake3_full` ou `(size_bytes, blake3_partial)` quando `<= 131_072` e `blake3_full IS NULL`) e `delete_media_items` (ordem estrita: `DeleteGuard`, seleção não vazia/sem duplicados/`confirmed_count`, `resolve_verified_media_path`, `trash_backend`, `DELETE` transacional apenas para confirmados deixando `ON DELETE CASCADE` e trigger FTS5 atuarem, e `cleanup_unreferenced_thumbnails`).
   - `src-tauri/src/lib.rs`: declara `pub mod media;`, regista `media::DeleteGuard::new(false)` em `.manage(...)` e o protocolo URI `media::THUMB_SCHEME` (`galeria-thumb`) delegando para `media::thumbs::handle_thumb_protocol_request`, mantendo intactos `db`, `fs` e a PoC.
   - Validado com `cargo check`, `cargo clippy -- -D warnings`, suite completa (`cargo test --manifest-path src-tauri/Cargo.toml` — 54 testes a passar) e verificações reais de integração (`ffmpeg.exe`/`ffprobe.exe` 9.1 com vídeo vertical 90°, `< 1s`, PNG alfa, HEVC 10-bit e `>= 15 min`, protocolo `galeria-thumb`, atalhos `.lnk`, NTFS Junction/symlink, Explorador e Reciclagem).
+- **Parte 4 (Pesquisa FTS5, filtros Pessoas + Etiquetas, índice vetorial USearch HNSW e SigLIP 2 texto ONNX INT8):**
+  - `src-tauri/src/search/mod.rs`: declara e re-exporta `fts`, `vector`, `siglip_text`, `query`, constantes (`SIGLIP_TEXT_MAX_TOKENS = 64`, `SIGLIP_PARITY_MIN_COSINE = 0.98`, `DEFAULT_SEARCH_LIMIT = 200`, `MAX_SEARCH_LIMIT = 1000`, `DEFAULT_VECTOR_CANDIDATES = 400`, `VECTOR_TMP_SUFFIX = ".tmp"`, `ORT_DEFAULT_INTRA_THREADS = 4`), erros tipados (`SearchErrorCode` em `SCREAMING_SNAKE_CASE`, `SearchError` em `camelCase` com `From<DbError>` e `From<std::io::Error>`, `SearchResult<T>`), conversão IEEE 754 `f32 <-> f16` pura em Rust (`f32_to_f16_bits`, `f16_bits_to_f32`), `l2_normalize`, `cosine_similarity`, `encode_f16_blob` e `decode_f16_blob` (2304 bytes / 1152-d, rejeitando dimensões inválidas, `NaN`/`Infinity` e norma zero).
+  - `src-tauri/src/search/fts.rs`: `SearchFilters`, `FtsMatch`, `build_fts_match_query` (termos Unicode alfanuméricos com preservação de marcas combinantes NFD, neutralização de operadores/sintaxe hostil FTS5 e prefixo `*` no último termo), `append_person_and_tag_filters` (deduplicação e lógica estrita `AND` via `EXISTS` parametrizados em `face_detections` com `is_false_positive = 0` OU `media_person_manual`, e `media_tags`) e `search_fts` (`m.status = 'ok'`, ranking `bm25(media_fts) ASC`).
+  - `src-tauri/src/search/vector.rs`: `VectorSearchMatch`, `VectorRebuildReport` e `VectorIndex` (`Mutex<usearch::Index>` + `Option<PathBuf>`, 1152-d, `MetricKind::Cos`, `ScalarKind::F16`), com `new_in_memory`, `open_or_create` (deteção de corrupção com `VectorIndexCorrupt`), `path`, `len`, `is_empty`, `upsert`, `remove`, `search` (`similarity = (1.0 - distance).clamp(-1.0, 1.0)`), `save_atomic` (`.tmp` + `MoveFileExW` com `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` e limpeza de `.tmp` em erro) e `rebuild_from_db` (reconstrução a partir de `media_frames` + `frame_vectors` ignorando blobs inválidos).
+  - `src-tauri/src/search/siglip_text.rs`: `SiglipTextConfig`, `TokenizedText`, trait `TextEmbedder: Send + Sync`, `SiglipTokenizer` (parser `serde_json` para `tokenizer.json` do `google/siglip2-so400m-patch14-384` com normalização em minúsculas, `added_tokens`, BPE com `merges` em string ou pares, `Metaspace`/`Replace`, `byte_fallback`, fallback Unigram Viterbi / longest-match, `<eos>`, truncagem e padding), `SiglipTextEncoder` (`OnceLock<Environment>` + `Session::builder(&env)` CPU-only com `ExecutionProviderDispatch::from(CPU::default())`, `GraphOptimizationLevel::Level3`, `inter_threads = 1`, `Mutex<Session>` e suporte opcional a `attention_mask`), `ParityPromptSample`, `ParityFixture`, `ParityCheckResult`, `ParityReport`, `verify_embedding_parity`, `verify_parity_fixture` e teste `#[ignore]` `test_siglip2_onnx_int8_parity_against_pytorch_fp16`.
+  - `src-tauri/src/search/query.rs`: `SearchMode` (`fts | visual_ai`), `SearchSort` (`relevance | created_desc | created_asc | mtime_desc | size_desc | name_asc`), `SearchRequest`, `SearchHit`, `SearchResponse` e `execute_search` (normalização de `limit`/`offset`, filtragem `status = 'ok'`, listagem filtrada em consulta FTS vazia/só pontuação, oversampling vetorial com chunking `IN (...)` de 500 chaves, agregação multi-fotograma por `media_id` retendo a maior similaridade e `matched_frame_ms`).
+  - `src-tauri/src/lib.rs`: declara `pub mod search;` mantendo intactos `db`, `fs`, `media` e todos os registos da PoC.
+  - `scripts/export_siglip2_text_onnx.py`: script offline de exportação e quantização reproduzível do codificador textual `google/siglip2-so400m-patch14-384` para ONNX INT8 e geração de `tokenizer.json` + `parity.json` (sem alterar `worker/pyproject.toml`).
+  - **Decisões técnicas e referência para as Partes 7, 10, 14 e 17:**
+    - **Separação de torres SigLIP 2:** a análise/indexação manual da pasta (Parte 7) corre a torre de **imagem** em `fp16` na GPU (RTX 5060, worker Python) e encerra libertando VRAM; a pesquisa Visual IA diária corre a torre de **texto** (`siglip2_text_int8.onnx`) sempre em **CPU no núcleo Rust (`ort`)**, sem arrancar o worker Python nem consumir VRAM.
+    - **Receita obrigatória de quantização INT8 (`scripts/export_siglip2_text_onnx.py`):** quantização dinâmica padrão (`per_channel=False`, `reduce_range=False`, todos os nós) degrada a paridade para `0.74–0.94` devido a outliers de ativação nos MLP `fc2`/`head` do `siglip2-so400m` e saturação `VPMADDUBSW` em AVX2 sem VNNI (i5-8400). A receita validada usa `quantize_dynamic` com `weight_type=QuantType.QUInt8`, `per_channel=True`, `reduce_range=True`, `use_external_data_format=False` (ficheiro único `~1.06 GB`) e exclusão dos **28 nós `fc2` + `head`**, atingindo cosseno **`min=0.992698`, `mean=0.994250`** contra `fp32` e passando `>= 0.98` contra PyTorch CUDA `fp16`.
+    - **Integração e empacotamento (Partes 10, 14 e 17):** manter `siglip2_text_int8.onnx` e `tokenizer.json` fora do Git (congelados localmente e empacotados na pasta portátil em `scripts/bundle-portable.ps1` na Parte 17); na integração Tauri (Partes 10/14), manter `SiglipTextEncoder` em cache singleton e carregá-lo em *lazy load* fora da thread de UI (~1,1–1,3 GB RAM e *cold load* de 256k tokens / 580k merges).
+    - **Compatibilidade `ort` `2.0.0-rc.15`:** exige `Environment` explícito (`ort::init().build()` em `OnceLock` estático) passado a `Session::builder(&env)`.
+  - Validado com `cargo check`, `cargo clippy --all-targets -- -D warnings` (0 warnings), suite completa (`cargo test --manifest-path src-tauri/Cargo.toml --lib` — 69 testes a passar, 0 falhas, 1 ignorado: 15 em `search::` + 54 das Partes 1–3) e validação real de paridade `test_siglip2_onnx_int8_parity_against_pytorch_fp16 -- --ignored` com o modelo oficial `google/siglip2-so400m-patch14-384` (8 prompts contra PyTorch CUDA `fp16`, todos `>= 0.98`).
 
 ## 5. Próxima parte a executar
 
-- Parte 4
+- Parte 5
