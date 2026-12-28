@@ -44,7 +44,7 @@
   - `capabilities/` — `default.json`
   - `gen/schemas/` — `acl-manifests.json`, `capabilities.json`, `desktop-schema.json`, `windows-schema.json`
   - `icons/` (ícones da aplicação)
-  - `src/` — `lib.rs`, `main.rs`, `player/mod.rs`, `player/poc.rs`
+  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `player/mod.rs`, `player/poc.rs`
   - `target/`
 - `worker/`
   - `.python-version`, `pyproject.toml`, `uv.lock`
@@ -64,7 +64,14 @@
     - Contratos IPC (`camelCase`, `PocErrorCode` em `SCREAMING_SNAKE_CASE`): `PocErrorCode`, `PocError`, `PocPlayerState`, `PocPlayerManager`, comandos `poc_load_video`, `poc_toggle_pause`, `poc_seek`, `poc_toggle_mute`, `poc_set_fullscreen`, `poc_set_video_visible`, `poc_get_state` e evento `"poc://state"`.
   - `src-tauri/src/lib.rs`: inicialização via `PocPlayerManager::attach`, encerramento em `CloseRequested` via `shutdown_then_destroy` e registo dos 7 comandos `poc_*` (e `greet`).
   - Frontend PoC (`src/poc/PlayerPoc.tsx`, `src/App.tsx`, `src/App.css`): interface de controlo e telemetria sobre a WebView2 transparente (não inspecionados nesta sessão).
+- **Parte 1 (Base de dados SQLite — WAL, migrações, FTS5 e rotação de backups):**
+  - `src-tauri/src/db/models.rs` (re-exportado em `src-tauri/src/db/mod.rs`): constantes (`SIGLIP_VECTOR_DIM = 1152`, `SIGLIP_VECTOR_F16_BYTES = 2304`, `DEFAULT_MAX_BACKUPS = 3`, `BACKUP_FILE_PREFIX = "galeria-backup-"`), erros tipados (`DbErrorCode` em `SCREAMING_SNAKE_CASE`, `DbError` em `camelCase`, `DbResult<T>`), enums de domínio em `snake_case` com `as_str`/`TryFrom<&str>` (`MediaType`, `MediaStatus`, `AiStatus`, `MusicStatus`, `PersonState`) e structs em `camelCase` (`LibraryRoot`, `MediaItem`, `MediaFrame`, `FrameVector`, `Tag`, `Person`, `FaceDetection`, `DuplicateDismissed`, `BackupInfo`).
+  - `src-tauri/src/db/migrations.rs`: `CURRENT_SCHEMA_VERSION = 1`, `schema_version` e `run_migrations` transacional/idempotente com `schema_migrations`, esquema v1 completo (`library_roots`, `media_items`, `media_frames`, `frame_vectors` com `CHECK` de 2304 bytes, `tags`, `media_tags`, `persons`, `face_detections`, `media_person_manual`, `duplicate_dismissed` com `CHECK (media_a_id < media_b_id)`), 10 índices de apoio, FTS5 `media_fts` (`unicode61 remove_diacritics 2`) e trigger `trg_media_items_after_delete_fts`.
+  - `src-tauri/src/db/backup.rs`: `create_and_rotate_backup` via `VACUUM INTO ?1` parametrizado (rejeita `max_backups < 1` ou transação ativa, limpa ficheiro parcial em erro e roda apenas `galeria-backup-*.db`) e `list_backups`.
+  - `src-tauri/src/db/mod.rs`: gestor single-writer `Database` (`Mutex<Connection>`, `open`, `open_in_memory`, `path`, `with_conn`, `with_transaction`, `create_backup`) com pragmas obrigatórios (`foreign_keys = ON`, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`, `temp_store = MEMORY`) e `sync_media_fts`.
+  - `src-tauri/src/lib.rs`: declara `pub mod db;` mantendo intactos os registos e ciclo de vida da PoC.
+  - Validado com testes unitários inline em `src-tauri/src/db/*.rs` (`cargo test --manifest-path src-tauri/Cargo.toml --lib db::`).
 
 ## 5. Próxima parte a executar
 
-- Parte 1
+- Parte 2
