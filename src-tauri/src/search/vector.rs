@@ -60,18 +60,6 @@ fn create_raw_index(capacity: usize) -> SearchResult<Index> {
     Ok(index)
 }
 
-fn path_to_utf8_str(path: &Path) -> SearchResult<&str> {
-    path.to_str().ok_or_else(|| {
-        SearchError::new(
-            SearchErrorCode::IoError,
-            format!(
-                "Caminho do índice USearch não é UTF-8 válido: '{}'.",
-                path.display()
-            ),
-        )
-    })
-}
-
 fn build_tmp_path(path: &Path) -> SearchResult<PathBuf> {
     if path.file_name().is_none() {
         return Err(SearchError::new(
@@ -106,18 +94,26 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
         .collect();
 
     // SAFETY: src_wide e dst_wide permanecem vivos e terminados em NUL durante toda a chamada.
-    let ok = unsafe {
-        MoveFileExW(
-            src_wide.as_ptr(),
-            dst_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+    // Windows Defender/Indexer pode reter brevemente o destino após escrita; tenta novamente em erro transitório 5/32.
+    for attempt in 0..5u32 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let transient = matches!(err.raw_os_error(), Some(5 | 32)) && !dst.is_dir();
+        if !transient || attempt == 4 {
+            return Err(err);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
     }
+    unreachable!()
 }
 
 #[cfg(not(windows))]
@@ -136,9 +132,18 @@ impl VectorIndex {
 
     pub fn open_or_create(path: &Path, capacity: usize) -> SearchResult<Self> {
         if path.exists() {
-            let path_str = path_to_utf8_str(path)?;
+            // I/O via Rust evita herança de handles Win32 do `fopen` C++ e suporta caminhos Unicode.
+            let bytes = std::fs::read(path).map_err(|e| {
+                SearchError::new(
+                    SearchErrorCode::VectorIndexCorrupt,
+                    format!(
+                        "Índice USearch ilegível em '{}': {e}",
+                        path.display()
+                    ),
+                )
+            })?;
             let index = create_raw_index(0)?;
-            index.load(path_str).map_err(|e| {
+            index.load_from_buffer(&bytes).map_err(|e| {
                 SearchError::new(
                     SearchErrorCode::VectorIndexCorrupt,
                     format!(
@@ -264,6 +269,30 @@ impl VectorIndex {
         Ok(())
     }
 
+    fn format_search_matches(keys: Vec<u64>, distances: Vec<f32>) -> Vec<VectorSearchMatch> {
+        let mut results: Vec<VectorSearchMatch> = keys
+            .into_iter()
+            .zip(distances)
+            .filter(|(_, distance)| distance.is_finite())
+            .map(|(usearch_key, distance)| {
+                let similarity = (1.0 - distance).clamp(-1.0, 1.0);
+                VectorSearchMatch {
+                    usearch_key,
+                    distance,
+                    similarity,
+                }
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            b.similarity
+                .total_cmp(&a.similarity)
+                .then_with(|| a.usearch_key.cmp(&b.usearch_key))
+        });
+
+        results
+    }
+
     pub fn search(&self, query_vector: &[f32], top_k: usize) -> SearchResult<Vec<VectorSearchMatch>> {
         let normalized = l2_normalize(query_vector)?;
         if top_k == 0 {
@@ -284,33 +313,48 @@ impl VectorIndex {
             )
         })?;
 
-        let mut results: Vec<VectorSearchMatch> = raw_matches
-            .keys
-            .into_iter()
-            .zip(raw_matches.distances)
-            .filter(|(_, distance)| distance.is_finite())
-            .map(|(usearch_key, distance)| {
-                let similarity = (1.0 - distance).clamp(-1.0, 1.0);
-                VectorSearchMatch {
-                    usearch_key,
-                    distance,
-                    similarity,
-                }
-            })
-            .collect();
+        Ok(Self::format_search_matches(
+            raw_matches.keys,
+            raw_matches.distances,
+        ))
+    }
 
-        results.sort_by(|a, b| {
-            b.similarity
-                .total_cmp(&a.similarity)
-                .then_with(|| a.usearch_key.cmp(&b.usearch_key))
-        });
+    pub fn filtered_search<F>(
+        &self,
+        query_vector: &[f32],
+        top_k: usize,
+        predicate: F,
+    ) -> SearchResult<Vec<VectorSearchMatch>>
+    where
+        F: Fn(u64) -> bool,
+    {
+        let normalized = l2_normalize(query_vector)?;
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
 
-        Ok(results)
+        let guard = self.lock_inner()?;
+        let current_len = guard.size();
+        if current_len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let k = top_k.min(current_len);
+        let raw_matches = guard.filtered_search(&normalized, k, predicate).map_err(|e| {
+            SearchError::new(
+                SearchErrorCode::VectorIndexError,
+                format!("Falha ao pesquisar com filtro no índice USearch: {e}"),
+            )
+        })?;
+
+        Ok(Self::format_search_matches(
+            raw_matches.keys,
+            raw_matches.distances,
+        ))
     }
 
     pub fn save_atomic(&self, path: &Path) -> SearchResult<()> {
         let tmp_path = build_tmp_path(path)?;
-        let tmp_str = path_to_utf8_str(&tmp_path)?;
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -318,17 +362,26 @@ impl VectorIndex {
             std::fs::create_dir_all(parent)?;
         }
 
-        let guard = self.lock_inner()?;
+        let buf = {
+            let guard = self.lock_inner()?;
+            let len = guard.serialized_length();
+            let mut buf = vec![0u8; len];
+            guard.save_to_buffer(&mut buf).map_err(|err| {
+                SearchError::new(
+                    SearchErrorCode::VectorIndexError,
+                    format!(
+                        "Falha ao serializar índice USearch para '{}': {err}",
+                        tmp_path.display()
+                    ),
+                )
+            })?;
+            buf
+        };
 
-        if let Err(err) = guard.save(tmp_str) {
+        // Escrita via std::fs usa handles não-herdáveis no Windows, evitando bloqueios no MoveFileExW.
+        if let Err(err) = std::fs::write(&tmp_path, &buf) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(SearchError::new(
-                SearchErrorCode::VectorIndexError,
-                format!(
-                    "Falha ao gravar ficheiro temporário USearch '{}': {err}",
-                    tmp_path.display()
-                ),
-            ));
+            return Err(SearchError::from(err));
         }
 
         if let Err(err) = replace_file_atomic(&tmp_path, path) {

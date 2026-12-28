@@ -21,8 +21,9 @@ pub use reconcile::{
 };
 pub use scanner::{classify_media_type, scan_root_incremental};
 pub use volume::{
-    VolumeResolver, WindowsVolumeResolver, list_library_roots, normalize_rel_path,
-    normalize_volume_guid, register_library_root, verify_root_availability,
+    WINDOWS_MAX_PATH_NO_PREFIX, VolumeResolver, WindowsVolumeResolver, list_library_roots,
+    normalize_rel_path, normalize_volume_guid, register_library_root, strip_extended_length_prefix,
+    verify_root_availability,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +224,10 @@ pub struct SyncReport {
     pub dir_errors: Vec<String>,
     pub circuit_breaker_tripped: bool,
     pub circuit_breaker: Option<CircuitBreakerInfo>,
+    #[serde(default)]
+    pub stale_thumb_rel_paths: Vec<String>,
+    #[serde(default)]
+    pub removed_usearch_keys: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +235,10 @@ pub struct SyncReport {
 pub struct PurgeMissingReport {
     pub purged_count: usize,
     pub backup: Option<BackupInfo>,
+    #[serde(default)]
+    pub purged_thumb_rel_paths: Vec<String>,
+    #[serde(default)]
+    pub purged_usearch_keys: Vec<i64>,
 }
 
 #[cfg(test)]
@@ -306,6 +315,8 @@ mod tests {
             dir_errors: Vec::new(),
             circuit_breaker_tripped: false,
             circuit_breaker: None,
+            stale_thumb_rel_paths: Vec::new(),
+            removed_usearch_keys: Vec::new(),
         };
         let val = serde_json::to_value(&report).unwrap();
         assert_eq!(val["rootsScanned"], 1);
@@ -316,6 +327,8 @@ mod tests {
         let purge = PurgeMissingReport {
             purged_count: 4,
             backup: None,
+            purged_thumb_rel_paths: Vec::new(),
+            purged_usearch_keys: Vec::new(),
         };
         let purge_val = serde_json::to_value(&purge).unwrap();
         assert_eq!(purge_val["purgedCount"], 4);

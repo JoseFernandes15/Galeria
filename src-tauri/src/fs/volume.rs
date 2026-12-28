@@ -1,12 +1,15 @@
 //! Resolução e validação de Volume GUID Windows, normalização de caminhos e gestão de `library_roots`.
 
-use std::path::{Component, Path, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use rusqlite::params;
 
 use crate::db::Database;
 use crate::db::models::{DbError, DbErrorCode, LibraryRoot};
+use crate::fs::scanner::is_reparse_point;
 use crate::fs::{FsError, FsErrorCode, FsResult, RootAvailability};
+
+pub const WINDOWS_MAX_PATH_NO_PREFIX: usize = 260;
 
 pub trait VolumeResolver {
     fn resolve_volume_guid(&self, path: &Path) -> FsResult<String>;
@@ -16,33 +19,43 @@ pub trait VolumeResolver {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsVolumeResolver;
 
-#[cfg(any(windows, test))]
-fn strip_short_verbatim_prefix(raw: &str) -> String {
+/// Remove `\\?\` (e converte `\\?\UNC\` em `\\`) apenas se o caminho resultante tiver `< 260` caracteres.
+pub fn strip_extended_length_prefix(path: &Path) -> PathBuf {
     const VERBATIM_UNC: &str = r"\\?\UNC\";
     const VERBATIM: &str = r"\\?\";
-    const MAX_SHORT_PATH: usize = 260;
+
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
 
     if raw
         .get(..VERBATIM_UNC.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VERBATIM_UNC))
     {
         let stripped = format!(r"\\{}", &raw[VERBATIM_UNC.len()..]);
-        if stripped.encode_utf16().count() < MAX_SHORT_PATH {
-            return stripped;
+        if stripped.encode_utf16().count() < WINDOWS_MAX_PATH_NO_PREFIX {
+            return PathBuf::from(stripped);
         }
-        return raw.to_owned();
+        return path.to_path_buf();
     }
 
     if let Some(stripped) = raw.strip_prefix(VERBATIM) {
         let bytes = stripped.as_bytes();
         let is_drive_path =
             bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-        if is_drive_path && stripped.encode_utf16().count() < MAX_SHORT_PATH {
-            return stripped.to_owned();
+        if is_drive_path && stripped.encode_utf16().count() < WINDOWS_MAX_PATH_NO_PREFIX {
+            return PathBuf::from(stripped);
         }
     }
 
-    raw.to_owned()
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn strip_short_verbatim_str(raw: &str) -> String {
+    strip_extended_length_prefix(Path::new(raw))
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(windows)]
@@ -85,7 +98,7 @@ impl VolumeResolver for WindowsVolumeResolver {
             )
         })?;
 
-        let mut prepared = strip_short_verbatim_prefix(&path_str.replace('/', "\\"));
+        let mut prepared = strip_short_verbatim_str(&path_str.replace('/', "\\"));
         if meta.is_dir() && !prepared.ends_with('\\') {
             prepared.push('\\');
         }
@@ -140,7 +153,7 @@ impl VolumeResolver for WindowsVolumeResolver {
             ));
         };
 
-        let mut mount_point = strip_short_verbatim_prefix(&mount_point_raw);
+        let mut mount_point = strip_short_verbatim_str(&mount_point_raw);
         if !mount_point.ends_with('\\') {
             mount_point.push('\\');
         }
@@ -460,7 +473,7 @@ fn normalize_mount_path_for_storage(mount_path: &Path) -> FsResult<String> {
 
     #[cfg(windows)]
     let normalized = {
-        let mut s = strip_short_verbatim_prefix(&raw_str.replace('/', "\\"));
+        let mut s = strip_short_verbatim_str(&raw_str.replace('/', "\\"));
         while s.ends_with('\\') && !is_windows_root_with_backslash(&s) {
             s.pop();
         }
@@ -487,6 +500,41 @@ fn normalized_key_components(path: &Path) -> FsResult<Vec<NormComponent>> {
         .collect())
 }
 
+pub(crate) fn is_same_or_subpath(root: &Path, candidate: &Path) -> bool {
+    let Ok(root_comps) = normalized_key_components(root) else {
+        return false;
+    };
+    let Ok(cand_comps) = normalized_key_components(candidate) else {
+        return false;
+    };
+    cand_comps.len() >= root_comps.len() && cand_comps.starts_with(&root_comps)
+}
+
+pub(crate) fn is_strict_subpath(root: &Path, candidate: &Path) -> bool {
+    let Ok(root_comps) = normalized_key_components(root) else {
+        return false;
+    };
+    let Ok(cand_comps) = normalized_key_components(candidate) else {
+        return false;
+    };
+    cand_comps.len() > root_comps.len() && cand_comps.starts_with(&root_comps)
+}
+
+fn keys_overlap(
+    new_key: &[NormComponent],
+    existing_key: &[NormComponent],
+) -> Option<FsErrorCode> {
+    if new_key == existing_key {
+        return Some(FsErrorCode::RootAlreadyExists);
+    }
+    let is_child = new_key.len() > existing_key.len() && new_key.starts_with(existing_key);
+    let is_parent = existing_key.len() > new_key.len() && existing_key.starts_with(new_key);
+    if is_child || is_parent {
+        return Some(FsErrorCode::NestedRootNotAllowed);
+    }
+    None
+}
+
 pub fn register_library_root(
     db: &Database,
     resolver: &dyn VolumeResolver,
@@ -508,20 +556,20 @@ pub fn register_library_root(
         ));
     }
 
-    match std::fs::metadata(mount_path) {
-        Ok(meta) if !meta.is_dir() => {
-            return Err(FsError::with_details(
-                FsErrorCode::InvalidPath,
-                "O caminho indicado para pasta raiz não é uma diretoria.",
-                mount_path.display().to_string(),
-            ));
-        }
-        Ok(_) => {
-            if let Err(err) = std::fs::read_dir(mount_path) {
+    match std::fs::symlink_metadata(mount_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(FsError::with_details(
-                    FsErrorCode::VolumeUnavailable,
-                    format!("Sem permissão para ler pasta raiz: {}", mount_path.display()),
-                    err.to_string(),
+                    FsErrorCode::InvalidPath,
+                    "A pasta raiz não pode ser um symlink ou junction (reparse point).",
+                    mount_path.display().to_string(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(FsError::with_details(
+                    FsErrorCode::InvalidPath,
+                    "O caminho indicado para pasta raiz não é uma diretoria.",
+                    mount_path.display().to_string(),
                 ));
             }
         }
@@ -545,6 +593,9 @@ pub fn register_library_root(
 
     let stored_mount_path = normalize_mount_path_for_storage(mount_path)?;
     let new_key = normalized_key_components(Path::new(&stored_mount_path))?;
+    let canonical_new_key = std::fs::canonicalize(mount_path)
+        .ok()
+        .and_then(|p| normalized_key_components(&p).ok());
 
     let raw_guid = resolver.resolve_volume_guid(mount_path)?;
     let volume_guid = normalize_volume_guid(&raw_guid)?;
@@ -574,45 +625,42 @@ pub fn register_library_root(
         for existing in &existing_roots {
             let existing_guid = normalize_volume_guid(&existing.volume_guid)
                 .unwrap_or_else(|_| existing.volume_guid.clone());
-            if !existing_guid.eq_ignore_ascii_case(&volume_guid) {
-                continue;
-            }
 
-            let existing_key = match normalized_key_components(Path::new(&existing.mount_path)) {
-                Ok(key) => key,
-                Err(_) => continue,
+            let lexical_overlap = if existing_guid.eq_ignore_ascii_case(&volume_guid) {
+                normalized_key_components(Path::new(&existing.mount_path))
+                    .ok()
+                    .and_then(|existing_key| keys_overlap(&new_key, &existing_key))
+            } else {
+                None
             };
 
-            if new_key == existing_key {
-                domain_err = Some(FsError::with_details(
-                    FsErrorCode::RootAlreadyExists,
-                    format!("A pasta raiz '{stored_mount_path}' já está registada."),
-                    format!("existing_id={}, mount_path={}", existing.id, existing.mount_path),
-                ));
-                return Err(DbError::new(
-                    DbErrorCode::InvalidInput,
-                    "Pasta raiz duplicada.",
-                ));
-            }
+            let canonical_overlap = canonical_new_key.as_deref().and_then(|canon_new| {
+                let existing_canon = std::fs::canonicalize(&existing.mount_path)
+                    .ok()
+                    .and_then(|p| normalized_key_components(&p).ok())?;
+                keys_overlap(canon_new, &existing_canon)
+            });
 
-            let is_child_of_existing =
-                new_key.len() > existing_key.len() && new_key.starts_with(&existing_key);
-            let is_parent_of_existing =
-                existing_key.len() > new_key.len() && existing_key.starts_with(&new_key);
-
-            if is_child_of_existing || is_parent_of_existing {
-                domain_err = Some(FsError::with_details(
-                    FsErrorCode::NestedRootNotAllowed,
-                    format!(
-                        "A pasta raiz '{stored_mount_path}' sobrepõe-se à raiz existente '{}'.",
-                        existing.mount_path
+            if let Some(code) = lexical_overlap.or(canonical_overlap) {
+                let (msg, db_msg) = match code {
+                    FsErrorCode::RootAlreadyExists => (
+                        format!("A pasta raiz '{stored_mount_path}' já está registada."),
+                        "Pasta raiz duplicada.",
                     ),
+                    _ => (
+                        format!(
+                            "A pasta raiz '{stored_mount_path}' sobrepõe-se à raiz existente '{}'.",
+                            existing.mount_path
+                        ),
+                        "Raiz aninhada ou sobreposta não permitida.",
+                    ),
+                };
+                domain_err = Some(FsError::with_details(
+                    code,
+                    msg,
                     format!("existing_id={}, mount_path={}", existing.id, existing.mount_path),
                 ));
-                return Err(DbError::new(
-                    DbErrorCode::InvalidInput,
-                    "Raiz aninhada ou sobreposta não permitida.",
-                ));
+                return Err(DbError::new(DbErrorCode::InvalidInput, db_msg));
             }
         }
 
@@ -671,30 +719,6 @@ pub fn verify_root_availability(
         return RootAvailability::PathInaccessible {
             reason: format!("Pasta raiz inacessível ou inexistente: {}", root.mount_path),
         };
-    }
-
-    match std::fs::metadata(mount_path) {
-        Ok(meta) => {
-            if !meta.is_dir() {
-                return RootAvailability::PathInaccessible {
-                    reason: format!("Caminho da raiz não é uma pasta: {}", root.mount_path),
-                };
-            }
-            if let Err(err) = std::fs::read_dir(mount_path) {
-                return RootAvailability::PathInaccessible {
-                    reason: format!(
-                        "Sem permissão para listar pasta raiz {}: {err}",
-                        root.mount_path
-                    ),
-                };
-            }
-        }
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            return RootAvailability::PathInaccessible {
-                reason: format!("Falha ao aceder à pasta raiz {}: {err}", root.mount_path),
-            };
-        }
-        Err(_) => {}
     }
 
     let actual_raw = match resolver.resolve_volume_guid(mount_path) {
@@ -773,21 +797,6 @@ mod tests {
             let err = normalize_volume_guid(invalid).unwrap_err();
             assert_eq!(err.code, FsErrorCode::InvalidPath);
         }
-    }
-
-    #[test]
-    fn strip_short_verbatim_prefix_handles_drive_long_volume_and_unc() {
-        assert_eq!(strip_short_verbatim_prefix(r"\\?\C:\Fotos"), r"C:\Fotos");
-        assert_eq!(
-            strip_short_verbatim_prefix(GUID_A_LOWER),
-            GUID_A_LOWER
-        );
-        assert_eq!(
-            strip_short_verbatim_prefix(r"\\?\UNC\nas\media"),
-            r"\\nas\media"
-        );
-        let long_path = format!(r"\\?\C:\{}", "a".repeat(270));
-        assert_eq!(strip_short_verbatim_prefix(&long_path), long_path);
     }
 
     #[test]
@@ -881,6 +890,17 @@ mod tests {
 
         let listed = list_library_roots(&db).unwrap();
         assert_eq!(listed, vec![r1, r2]);
+
+        // Symlink para pasta já registada é rejeitado.
+        #[cfg(windows)]
+        {
+            let link_dir = dir.path().join("FotosLink");
+            if std::os::windows::fs::symlink_dir(&root_a, &link_dir).is_ok() {
+                let sym_err =
+                    register_library_root(&db, &resolver, &link_dir, "Link").unwrap_err();
+                assert_eq!(sym_err.code, FsErrorCode::InvalidPath);
+            }
+        }
     }
 
     #[test]

@@ -4,8 +4,9 @@ pub mod delete;
 pub mod export;
 pub mod thumbs;
 
+use std::collections::HashMap;
 use std::fmt;
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rusqlite::{OptionalExtension, params};
@@ -13,6 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::db::models::{DbError, LibraryRoot, MediaType};
+pub(crate) use crate::fs::scanner::is_reparse_point;
+pub(crate) use crate::fs::volume::{is_same_or_subpath, is_strict_subpath};
+pub use crate::fs::volume::{WINDOWS_MAX_PATH_NO_PREFIX, strip_extended_length_prefix};
 use crate::fs::volume::{VolumeResolver, verify_root_availability};
 use crate::fs::{FsError, FsErrorCode, RootAvailability};
 
@@ -34,7 +38,6 @@ pub use thumbs::{
 pub const THUMB_MAX_DIMENSION: u32 = 480;
 pub const THUMB_WEBP_QUALITY: u8 = 78;
 pub const THUMB_SCHEME: &str = "galeria-thumb";
-pub const WINDOWS_MAX_PATH_NO_PREFIX: usize = 260;
 pub const LONG_VIDEO_THRESHOLD_MS: i64 = 900_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,38 +201,6 @@ pub struct ResolvedMediaFile {
     pub thumb_rel_path: Option<String>,
 }
 
-/// Remove `\\?\` (e converte `\\?\UNC\` em `\\`) apenas se o caminho resultante tiver `< 260` caracteres.
-pub fn strip_extended_length_prefix(path: &Path) -> PathBuf {
-    const VERBATIM_UNC: &str = r"\\?\UNC\";
-    const VERBATIM: &str = r"\\?\";
-
-    let Some(raw) = path.to_str() else {
-        return path.to_path_buf();
-    };
-
-    if raw
-        .get(..VERBATIM_UNC.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VERBATIM_UNC))
-    {
-        let stripped = format!(r"\\{}", &raw[VERBATIM_UNC.len()..]);
-        if stripped.encode_utf16().count() < WINDOWS_MAX_PATH_NO_PREFIX {
-            return PathBuf::from(stripped);
-        }
-        return path.to_path_buf();
-    }
-
-    if let Some(stripped) = raw.strip_prefix(VERBATIM) {
-        let bytes = stripped.as_bytes();
-        let is_drive_path =
-            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-        if is_drive_path && stripped.encode_utf16().count() < WINDOWS_MAX_PATH_NO_PREFIX {
-            return PathBuf::from(stripped);
-        }
-    }
-
-    path.to_path_buf()
-}
-
 #[cfg(windows)]
 fn bundled_binary_names() -> (&'static str, &'static str) {
     ("ffmpeg.exe", "ffprobe.exe")
@@ -263,7 +234,6 @@ pub fn resolve_bundled_binaries(base_dir: Option<&Path>) -> MediaResult<BundledB
         candidates.push(dir.join("bin"));
         candidates.push(dir.join("resources").join("bin"));
     } else {
-        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin"));
         if let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
@@ -271,6 +241,8 @@ pub fn resolve_bundled_binaries(base_dir: Option<&Path>) -> MediaResult<BundledB
             candidates.push(exe_dir.join("bin"));
             candidates.push(exe_dir.join("resources").join("bin"));
         }
+        #[cfg(debug_assertions)]
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin"));
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("src-tauri").join("bin"));
             candidates.push(cwd.join("bin"));
@@ -305,99 +277,6 @@ pub(crate) fn configure_background_command(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 pub(crate) fn configure_background_command(_cmd: &mut Command) {}
-
-pub(crate) const WINDOWS_REPARSE_POINT_ATTR: u32 = 0x0400;
-
-pub(crate) const fn is_reparse_point_attr(attrs: u32) -> bool {
-    (attrs & WINDOWS_REPARSE_POINT_ATTR) != 0
-}
-
-#[cfg(windows)]
-pub(crate) fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    is_reparse_point_attr(meta.file_attributes())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
-    false
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum NormComp {
-    Disk(u8),
-    Unc(String, String),
-    Verbatim(String),
-    DeviceNs(String),
-    RootDir,
-    Normal(String),
-}
-
-fn normalize_segment_case(text: &str) -> String {
-    #[cfg(windows)]
-    {
-        text.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        text.to_owned()
-    }
-}
-
-fn normalized_path_components(path: &Path) -> Option<Vec<NormComp>> {
-    let mut comps = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(prefix) => {
-                let norm = match prefix.kind() {
-                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
-                        NormComp::Disk(drive.to_ascii_lowercase())
-                    }
-                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-                        NormComp::Unc(
-                            server.to_str()?.to_lowercase(),
-                            share.to_str()?.to_lowercase(),
-                        )
-                    }
-                    Prefix::Verbatim(name) => NormComp::Verbatim(name.to_str()?.to_lowercase()),
-                    Prefix::DeviceNS(dev) => NormComp::DeviceNs(dev.to_str()?.to_lowercase()),
-                };
-                comps.push(norm);
-            }
-            Component::RootDir => comps.push(NormComp::RootDir),
-            Component::CurDir => {}
-            Component::ParentDir => return None,
-            Component::Normal(seg) => {
-                let s = seg.to_str()?;
-                if !s.is_empty() {
-                    comps.push(NormComp::Normal(normalize_segment_case(s)));
-                }
-            }
-        }
-    }
-    if comps.is_empty() { None } else { Some(comps) }
-}
-
-pub(crate) fn is_same_or_subpath(root: &Path, candidate: &Path) -> bool {
-    let Some(root_comps) = normalized_path_components(root) else {
-        return false;
-    };
-    let Some(cand_comps) = normalized_path_components(candidate) else {
-        return false;
-    };
-    cand_comps.len() >= root_comps.len() && cand_comps.starts_with(&root_comps)
-}
-
-pub(crate) fn is_strict_subpath(root: &Path, candidate: &Path) -> bool {
-    let Some(root_comps) = normalized_path_components(root) else {
-        return false;
-    };
-    let Some(cand_comps) = normalized_path_components(candidate) else {
-        return false;
-    };
-    cand_comps.len() > root_comps.len() && cand_comps.starts_with(&root_comps)
-}
 
 fn join_validated_rel_path(root_mount_path: &Path, rel_path: &str) -> MediaResult<PathBuf> {
     if rel_path.is_empty()
@@ -437,10 +316,22 @@ fn join_validated_rel_path(root_mount_path: &Path, rel_path: &str) -> MediaResul
     Ok(abs_path)
 }
 
+pub(crate) type VerifiedRootCache = HashMap<i64, MediaResult<(PathBuf, PathBuf)>>;
+
 pub fn resolve_verified_media_path(
     db: &Database,
     resolver: &dyn VolumeResolver,
     media_id: i64,
+) -> MediaResult<ResolvedMediaFile> {
+    let mut cache = VerifiedRootCache::new();
+    resolve_verified_media_path_with_cache(db, resolver, media_id, &mut cache)
+}
+
+pub(crate) fn resolve_verified_media_path_with_cache(
+    db: &Database,
+    resolver: &dyn VolumeResolver,
+    media_id: i64,
+    root_cache: &mut VerifiedRootCache,
 ) -> MediaResult<ResolvedMediaFile> {
     struct JoinedRow {
         media_id: i64,
@@ -456,38 +347,37 @@ pub fn resolve_verified_media_path(
     }
 
     let row = db.with_conn(|conn| {
-        Ok(conn
-            .query_row(
-                "SELECT
-                    m.id,
-                    m.root_id,
-                    m.rel_path,
-                    m.media_type,
-                    m.size_bytes,
-                    m.blake3_partial,
-                    m.thumb_rel_path,
-                    r.volume_guid,
-                    r.mount_path,
-                    r.label
-                 FROM media_items m
-                 INNER JOIN library_roots r ON r.id = m.root_id
-                 WHERE m.id = ?1",
-                params![media_id],
-                |r| {
-                    Ok(JoinedRow {
-                        media_id: r.get(0)?,
-                        root_id: r.get(1)?,
-                        rel_path: r.get(2)?,
-                        media_type_raw: r.get(3)?,
-                        size_bytes: r.get(4)?,
-                        blake3_partial: r.get(5)?,
-                        thumb_rel_path: r.get(6)?,
-                        volume_guid: r.get(7)?,
-                        mount_path: r.get(8)?,
-                        label: r.get(9)?,
-                    })
-                },
-            )
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                m.id,
+                m.root_id,
+                m.rel_path,
+                m.media_type,
+                m.size_bytes,
+                m.blake3_partial,
+                m.thumb_rel_path,
+                r.volume_guid,
+                r.mount_path,
+                r.label
+             FROM media_items m
+             INNER JOIN library_roots r ON r.id = m.root_id
+             WHERE m.id = ?1",
+        )?;
+        Ok(stmt
+            .query_row(params![media_id], |r| {
+                Ok(JoinedRow {
+                    media_id: r.get(0)?,
+                    root_id: r.get(1)?,
+                    rel_path: r.get(2)?,
+                    media_type_raw: r.get(3)?,
+                    size_bytes: r.get(4)?,
+                    blake3_partial: r.get(5)?,
+                    thumb_rel_path: r.get(6)?,
+                    volume_guid: r.get(7)?,
+                    mount_path: r.get(8)?,
+                    label: r.get(9)?,
+                })
+            })
             .optional()?)
     })?;
 
@@ -500,32 +390,44 @@ pub fn resolve_verified_media_path(
     };
 
     let media_type = MediaType::try_from(row.media_type_raw.as_str())?;
-    let root = LibraryRoot {
-        id: row.root_id,
-        volume_guid: row.volume_guid,
-        mount_path: row.mount_path,
-        label: row.label,
-    };
+    let (root_mount_path, canonical_root) = root_cache
+        .entry(row.root_id)
+        .or_insert_with(|| {
+            let root = LibraryRoot {
+                id: row.root_id,
+                volume_guid: row.volume_guid,
+                mount_path: row.mount_path,
+                label: row.label,
+            };
+            match verify_root_availability(&root, resolver) {
+                RootAvailability::Available => {}
+                RootAvailability::PathInaccessible { reason } => {
+                    return Err(MediaError::with_details(
+                        MediaErrorCode::RootUnavailable,
+                        format!("Pasta raiz inacessível para root_id={}.", root.id),
+                        reason,
+                    ));
+                }
+                RootAvailability::VolumeGuidMismatch { expected, actual } => {
+                    return Err(MediaError::with_details(
+                        MediaErrorCode::RootUnavailable,
+                        format!("Volume GUID da pasta raiz divergiu para root_id={}.", root.id),
+                        format!("expected={expected}, actual={actual}"),
+                    ));
+                }
+            }
+            let mount = PathBuf::from(&root.mount_path);
+            let canon = std::fs::canonicalize(&mount).map_err(|err| {
+                MediaError::with_details(
+                    MediaErrorCode::RootUnavailable,
+                    format!("Falha ao canonicalizar pasta raiz '{}'.", mount.display()),
+                    err.to_string(),
+                )
+            })?;
+            Ok((mount, canon))
+        })
+        .clone()?;
 
-    match verify_root_availability(&root, resolver) {
-        RootAvailability::Available => {}
-        RootAvailability::PathInaccessible { reason } => {
-            return Err(MediaError::with_details(
-                MediaErrorCode::RootUnavailable,
-                format!("Pasta raiz inacessível para media_id={media_id}."),
-                reason,
-            ));
-        }
-        RootAvailability::VolumeGuidMismatch { expected, actual } => {
-            return Err(MediaError::with_details(
-                MediaErrorCode::RootUnavailable,
-                format!("Volume GUID da pasta raiz divergiu para media_id={media_id}."),
-                format!("expected={expected}, actual={actual}"),
-            ));
-        }
-    }
-
-    let root_mount_path = PathBuf::from(&root.mount_path);
     let abs_path = join_validated_rel_path(&root_mount_path, &row.rel_path)?;
 
     let sym_meta = std::fs::symlink_metadata(&abs_path).map_err(|err| {
@@ -558,16 +460,6 @@ pub fn resolve_verified_media_path(
         ));
     }
 
-    let canonical_root = std::fs::canonicalize(&root_mount_path).map_err(|err| {
-        MediaError::with_details(
-            MediaErrorCode::RootUnavailable,
-            format!(
-                "Falha ao canonicalizar pasta raiz '{}'.",
-                root_mount_path.display()
-            ),
-            err.to_string(),
-        )
-    })?;
     let canonical_path = std::fs::canonicalize(&abs_path).map_err(|err| {
         MediaError::with_details(
             MediaErrorCode::IoError,
@@ -689,9 +581,9 @@ pub(crate) mod tests {
         let from_fs = MediaError::from(FsError::new(FsErrorCode::VolumeGuidMismatch, "divergiu"));
         assert_eq!(from_fs.code, MediaErrorCode::RootUnavailable);
 
-        assert!(is_reparse_point_attr(0x0400));
-        assert!(is_reparse_point_attr(0x0410));
-        assert!(!is_reparse_point_attr(0x0020));
+        assert!(crate::fs::scanner::is_reparse_point_attr(0x0400));
+        assert!(crate::fs::scanner::is_reparse_point_attr(0x0410));
+        assert!(!crate::fs::scanner::is_reparse_point_attr(0x0020));
     }
 
     #[test]

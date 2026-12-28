@@ -700,7 +700,25 @@ impl PocPlayerManager {
                 if let Some(events) = lock(&shared.events).take() {
                     let _ = events.join();
                 }
-                drop(mpv); // última referência: mpv_terminate_destroy
+                // Aguarda comandos concorrentes largarem o Arc<Mpv> antes de destruir o HWND de vídeo.
+                let mut mpv = mpv;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match Arc::try_unwrap(mpv) {
+                        Ok(inner) => {
+                            drop(inner); // mpv_terminate_destroy antes de destruir o HWND
+                            break;
+                        }
+                        Err(arc) => {
+                            if std::time::Instant::now() >= deadline {
+                                drop(arc);
+                                break;
+                            }
+                            mpv = arc;
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                }
                 let _ = window.destroy();
             })
             .is_ok()

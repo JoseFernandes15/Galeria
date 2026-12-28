@@ -3,25 +3,38 @@ pub mod fs;
 pub mod media;
 mod player;
 pub mod search;
+pub mod worker;
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use player::poc::{self, PocPlayerManager};
 use tauri::Manager;
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let thumbs_dirs: OnceLock<(PathBuf, Option<PathBuf>)> = OnceLock::new();
+
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .manage(media::DeleteGuard::new(false))
-        .register_uri_scheme_protocol(media::THUMB_SCHEME, |ctx, request| {
-            let app_data_dir = ctx.app_handle().path().app_data_dir().ok();
-            let thumbs_root = media::thumbs::resolve_default_thumbs_dir(app_data_dir);
-            media::thumbs::handle_thumb_protocol_request(&thumbs_root, request)
+        .register_asynchronous_uri_scheme_protocol(media::THUMB_SCHEME, move |ctx, request, responder| {
+            let (thumbs_root, canonical_root) = thumbs_dirs
+                .get_or_init(|| {
+                    let app_data_dir = ctx.app_handle().path().app_data_dir().ok();
+                    let root = media::thumbs::resolve_default_thumbs_dir(app_data_dir);
+                    let canon = std::fs::canonicalize(&root).ok();
+                    (root, canon)
+                })
+                .clone();
+
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = media::thumbs::handle_thumb_protocol_request_cached(
+                    &thumbs_root,
+                    canonical_root.as_deref(),
+                    request,
+                );
+                responder.respond(response);
+            });
         })
         .setup(|app| {
             let manager = PocPlayerManager::new(app.handle().clone());
@@ -40,7 +53,6 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             poc::poc_load_video,
             poc::poc_toggle_pause,
             poc::poc_seek,

@@ -81,7 +81,7 @@ pub struct ParityReport {
 pub struct SiglipTokenizer {
     vocab: HashMap<String, i64>,
     unigram_scores: Option<HashMap<String, f64>>,
-    merges: HashMap<(String, String), usize>,
+    merges: HashMap<String, usize>,
     special_tokens: Vec<(String, i64)>,
     lowercase: bool,
     use_metaspace: bool,
@@ -92,6 +92,61 @@ pub struct SiglipTokenizer {
     bos_token_id: Option<i64>,
     eos_token_id: Option<i64>,
     max_length: usize,
+}
+
+#[derive(Deserialize)]
+struct RawTokenizerJson {
+    model: RawTokenizerModel,
+    #[serde(default)]
+    added_tokens: Vec<RawAddedToken>,
+    normalizer: Option<Value>,
+    pre_tokenizer: Option<Value>,
+    post_processor: Option<Value>,
+    padding: Option<RawPadding>,
+    eos_token_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RawTokenizerModel {
+    vocab: RawVocab,
+    #[serde(default)]
+    merges: Vec<RawMerge>,
+    unk_id: Option<i64>,
+    unk_token: Option<String>,
+    byte_fallback: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawVocab {
+    Map(HashMap<String, i64>),
+    Unigram(Vec<(String, Option<f64>)>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawMerge {
+    Line(String),
+    Pair(String, String),
+}
+
+#[derive(Deserialize)]
+struct RawAddedToken {
+    content: Option<String>,
+    id: Option<i64>,
+    special: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawPadding {
+    pad_id: Option<i64>,
+}
+
+fn push_merge_key(buf: &mut String, left: &str, right: &str) {
+    buf.clear();
+    buf.push_str(left);
+    buf.push('\0');
+    buf.push_str(right);
 }
 
 struct NormalizerFlags {
@@ -244,72 +299,31 @@ impl SiglipTokenizer {
             }
         })?;
 
-        let root: Value = serde_json::from_str(&raw).map_err(|e| {
+        let root: RawTokenizerJson = serde_json::from_str(&raw).map_err(|e| {
             SearchError::new(
                 SearchErrorCode::TokenizerError,
                 format!("JSON inválido em '{}': {e}", path.display()),
             )
         })?;
 
-        Self::from_json_value(&root, max_length)
+        Self::from_raw(root, max_length)
     }
 
-    fn from_json_value(root: &Value, max_length: usize) -> SearchResult<Self> {
-        let model = root
-            .get("model")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                SearchError::new(
-                    SearchErrorCode::TokenizerError,
-                    "Secção 'model' em falta no tokenizer.json.",
-                )
-            })?;
-
-        let mut vocab = HashMap::new();
-        let mut unigram_scores: Option<HashMap<String, f64>> = None;
-
-        match model.get("vocab") {
-            Some(Value::Object(map)) => {
-                vocab.reserve(map.len());
-                for (token, id_val) in map {
-                    let id = id_val.as_i64().ok_or_else(|| {
-                        SearchError::new(
-                            SearchErrorCode::TokenizerError,
-                            format!("ID inválido no vocabulário para token '{token}'."),
-                        )
-                    })?;
-                    vocab.insert(token.clone(), id);
-                }
-            }
-            Some(Value::Array(items)) => {
-                vocab.reserve(items.len());
+    fn from_raw(root: RawTokenizerJson, max_length: usize) -> SearchResult<Self> {
+        let model = root.model;
+        let (mut vocab, unigram_scores) = match model.vocab {
+            RawVocab::Map(map) => (map, None),
+            RawVocab::Unigram(items) => {
+                let mut vocab = HashMap::with_capacity(items.len());
                 let mut scores = HashMap::with_capacity(items.len());
-                for (idx, item) in items.iter().enumerate() {
-                    let pair = item.as_array().ok_or_else(|| {
-                        SearchError::new(
-                            SearchErrorCode::TokenizerError,
-                            format!("Entrada Unigram inválida no índice {idx}."),
-                        )
-                    })?;
-                    let token = pair.first().and_then(Value::as_str).ok_or_else(|| {
-                        SearchError::new(
-                            SearchErrorCode::TokenizerError,
-                            format!("Token Unigram em falta no índice {idx}."),
-                        )
-                    })?;
-                    let score = pair.get(1).and_then(Value::as_f64).unwrap_or(-10.0);
-                    vocab.insert(token.to_owned(), idx as i64);
-                    scores.insert(token.to_owned(), score);
+                for (idx, (token, score_opt)) in items.into_iter().enumerate() {
+                    let score = score_opt.unwrap_or(-10.0);
+                    vocab.insert(token.clone(), idx as i64);
+                    scores.insert(token, score);
                 }
-                unigram_scores = Some(scores);
+                (vocab, Some(scores))
             }
-            _ => {
-                return Err(SearchError::new(
-                    SearchErrorCode::TokenizerError,
-                    "Campo 'model.vocab' em falta ou com formato não suportado.",
-                ));
-            }
-        }
+        };
 
         if vocab.is_empty() {
             return Err(SearchError::new(
@@ -322,44 +336,42 @@ impl SiglipTokenizer {
         let mut added_eos: Option<i64> = None;
         let mut added_pad: Option<i64> = None;
 
-        if let Some(added) = root.get("added_tokens").and_then(Value::as_array) {
-            for entry in added {
-                let Some(content) = entry.get("content").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(id) = entry.get("id").and_then(Value::as_i64) else {
-                    continue;
-                };
-                vocab.entry(content.to_owned()).or_insert(id);
-                if !content.is_empty() {
-                    special_tokens.push((content.to_owned(), id));
+        for entry in root.added_tokens {
+            let (Some(content), Some(id)) = (entry.content, entry.id) else {
+                continue;
+            };
+            vocab.entry(content.clone()).or_insert(id);
+            if entry.special == Some(true) {
+                if matches!(content.as_str(), "<eos>" | "</s>" | "<|endoftext|>")
+                    && added_eos.is_none()
+                {
+                    added_eos = Some(id);
                 }
-                if entry.get("special").and_then(Value::as_bool) == Some(true) {
-                    if matches!(content, "<eos>" | "</s>" | "<|endoftext|>") && added_eos.is_none()
-                    {
-                        added_eos = Some(id);
-                    }
-                    if matches!(content, "<pad>" | "[PAD]" | "<|pad|>") && added_pad.is_none() {
-                        added_pad = Some(id);
-                    }
+                if matches!(content.as_str(), "<pad>" | "[PAD]" | "<|pad|>") && added_pad.is_none()
+                {
+                    added_pad = Some(id);
                 }
+            }
+            if !content.is_empty() {
+                special_tokens.push((content, id));
             }
         }
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
-        let mut merges = HashMap::new();
-        if let Some(merge_entries) = model.get("merges").and_then(Value::as_array) {
-            merges.reserve(merge_entries.len());
-            for (rank, entry) in merge_entries.iter().enumerate() {
-                if let Some(line) = entry.as_str() {
+        let mut merges = HashMap::with_capacity(model.merges.len());
+        for (rank, entry) in model.merges.into_iter().enumerate() {
+            match entry {
+                RawMerge::Line(line) => {
                     if let Some((left, right)) = line.split_once(' ') {
-                        merges.insert((left.to_owned(), right.to_owned()), rank);
+                        let mut key = String::with_capacity(left.len() + right.len() + 1);
+                        push_merge_key(&mut key, left, right);
+                        merges.insert(key, rank);
                     }
-                } else if let Some(pair) = entry.as_array()
-                    && pair.len() == 2
-                    && let (Some(left), Some(right)) = (pair[0].as_str(), pair[1].as_str())
-                {
-                    merges.insert((left.to_owned(), right.to_owned()), rank);
+                }
+                RawMerge::Pair(left, right) => {
+                    let mut key = String::with_capacity(left.len() + right.len() + 1);
+                    push_merge_key(&mut key, &left, &right);
+                    merges.insert(key, rank);
                 }
             }
         }
@@ -370,13 +382,13 @@ impl SiglipTokenizer {
             replaces_space_with_metaspace: false,
             prepends_metaspace: false,
         };
-        if let Some(normalizer) = root.get("normalizer") {
+        if let Some(ref normalizer) = root.normalizer {
             inspect_normalizer(normalizer, &mut norm_flags);
         }
 
         let mut use_metaspace = norm_flags.replaces_space_with_metaspace;
         let mut prepend_metaspace = norm_flags.prepends_metaspace;
-        if let Some(pre_tok) = root.get("pre_tokenizer") {
+        if let Some(ref pre_tok) = root.pre_tokenizer {
             inspect_pre_tokenizer(pre_tok, &mut use_metaspace, &mut prepend_metaspace);
         }
 
@@ -389,36 +401,26 @@ impl SiglipTokenizer {
         let lowercase = norm_flags.has_lowercase || !norm_flags.explicit_no_lowercase;
 
         let unk_token_id = model
-            .get("unk_id")
-            .and_then(Value::as_i64)
-            .or_else(|| {
-                model
-                    .get("unk_token")
-                    .and_then(Value::as_str)
-                    .and_then(|t| vocab.get(t).copied())
-            })
+            .unk_id
+            .or_else(|| model.unk_token.as_deref().and_then(|t| vocab.get(t).copied()))
             .or_else(|| vocab.get("<unk>").copied())
             .or_else(|| vocab.get("[UNK]").copied())
             .unwrap_or(0);
 
         let pad_token_id = root
-            .get("padding")
-            .and_then(|p| p.get("pad_id"))
-            .and_then(Value::as_i64)
+            .padding
+            .and_then(|p| p.pad_id)
             .or(added_pad)
             .or_else(|| vocab.get("<pad>").copied())
             .or_else(|| vocab.get("[PAD]").copied())
             .unwrap_or(0);
 
         let (bos_token_id, template_eos) =
-            parse_template_bos_eos(root.get("post_processor"), &vocab);
-        let eos_token_id = template_eos
-            .or_else(|| root.get("eos_token_id").and_then(Value::as_i64))
-            .or(added_eos);
+            parse_template_bos_eos(root.post_processor.as_ref(), &vocab);
+        let eos_token_id = template_eos.or(root.eos_token_id).or(added_eos);
 
         let byte_fallback = model
-            .get("byte_fallback")
-            .and_then(Value::as_bool)
+            .byte_fallback
             .unwrap_or_else(|| vocab.contains_key("<0x00>"));
 
         Ok(Self {
@@ -567,14 +569,15 @@ impl SiglipTokenizer {
             return;
         }
         let mut symbols: Vec<String> = piece.chars().map(|ch| ch.to_string()).collect();
+        let mut pair_buf = String::new();
 
         while symbols.len() > 1 {
             let mut best_rank = usize::MAX;
             let mut best_idx: Option<usize> = None;
 
             for (idx, window) in symbols.windows(2).enumerate() {
-                let pair = (window[0].clone(), window[1].clone());
-                if let Some(&rank) = self.merges.get(&pair)
+                push_merge_key(&mut pair_buf, &window[0], &window[1]);
+                if let Some(&rank) = self.merges.get(&pair_buf)
                     && rank < best_rank
                 {
                     best_rank = rank;
@@ -1191,6 +1194,42 @@ mod tests {
         let encoded = tok.encode("Mar Azul").unwrap();
         assert_eq!(encoded.input_ids, vec![3, 4, 1, 0, 0]);
         assert_eq!(encoded.attention_mask, vec![1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn tokenizer_byte_fallback_encodes_unknown_utf8_emoji_bytes() {
+        let dir = TestTempDir::new("tokenizer-byte-fallback");
+        let tok_path = dir.path().join("tokenizer.json");
+        let json = serde_json::json!({
+            "added_tokens": [
+                { "id": 0, "content": "<pad>", "special": true },
+                { "id": 1, "content": "<eos>", "special": true },
+                { "id": 2, "content": "<unk>", "special": true }
+            ],
+            "model": {
+                "type": "BPE",
+                "unk_token": "<unk>",
+                "byte_fallback": true,
+                "vocab": {
+                    "<pad>": 0,
+                    "<eos>": 1,
+                    "<unk>": 2,
+                    "\u{2581}": 3,
+                    "<0xF0>": 10,
+                    "<0x9F>": 11,
+                    "<0x9A>": 12,
+                    "<0x80>": 13
+                },
+                "merges": []
+            }
+        });
+        std::fs::write(&tok_path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let tok = SiglipTokenizer::from_file(&tok_path, 8).unwrap();
+        // '🚀' em UTF-8 = [0xF0, 0x9F, 0x9A, 0x80]
+        let encoded = tok.encode("🚀").unwrap();
+        assert_eq!(encoded.input_ids, vec![3, 10, 11, 12, 13, 1, 0, 0]);
+        assert_eq!(encoded.attention_mask, vec![1, 1, 1, 1, 1, 1, 0, 0]);
     }
 
     #[test]

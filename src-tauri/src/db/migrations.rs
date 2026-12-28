@@ -128,7 +128,7 @@ CREATE TABLE duplicate_dismissed (
     CHECK (media_a_id < media_b_id)
 );
 
-CREATE INDEX idx_media_items_status ON media_items(status);
+CREATE INDEX idx_media_items_status_created ON media_items(status, created_at_ms DESC, id DESC);
 CREATE INDEX idx_media_items_blake3_partial ON media_items(blake3_partial);
 CREATE INDEX idx_media_items_blake3_full ON media_items(blake3_full);
 CREATE INDEX idx_media_items_thumb_rel_path ON media_items(thumb_rel_path);
@@ -624,7 +624,7 @@ mod tests {
     fn expected_indexes_exist() {
         let conn = migrated_conn();
         let expected = [
-            "idx_media_items_status",
+            "idx_media_items_status_created",
             "idx_media_items_blake3_partial",
             "idx_media_items_blake3_full",
             "idx_media_items_thumb_rel_path",

@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::models::{
     AiStatus, DEFAULT_MAX_BACKUPS, DbError, DbErrorCode, DbResult, LibraryRoot, MediaStatus,
+    MusicStatus,
 };
-use crate::db::{Database, sync_media_fts};
+use crate::db::{Database, insert_new_media_fts, sync_media_fts};
 use crate::fs::hasher::compute_blake3_full;
 use crate::fs::scanner::{load_root_snapshots, rel_path_key, scan_root_with_snapshots};
 use crate::fs::volume::{VolumeResolver, list_library_roots, verify_root_availability};
@@ -192,11 +193,44 @@ fn update_existing_scanned_file(
     tx: &rusqlite::Transaction<'_>,
     existing: &ExistingMediaSnapshot,
     file: &ScannedFile,
+    stale_thumb_rel_paths: &mut Vec<String>,
+    removed_usearch_keys: &mut Vec<i64>,
 ) -> DbResult<()> {
     let content_changed = existing.size_bytes != file.size_bytes
         || existing.blake3_partial.as_deref() != Some(file.blake3_partial.as_str());
 
     if content_changed {
+        let old_thumb: Option<String> = tx
+            .query_row(
+                "SELECT thumb_rel_path FROM media_items WHERE id = ?1",
+                params![existing.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(thumb) = old_thumb.filter(|t| !t.is_empty()) {
+            stale_thumb_rel_paths.push(thumb);
+        }
+
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT usearch_key FROM media_frames WHERE media_id = ?1 ORDER BY usearch_key ASC",
+            )?;
+            let keys = stmt.query_map(params![existing.id], |r| r.get::<_, i64>(0))?;
+            for key in keys {
+                removed_usearch_keys.push(key?);
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM media_frames WHERE media_id = ?1",
+            params![existing.id],
+        )?;
+        tx.execute(
+            "DELETE FROM face_detections WHERE media_id = ?1",
+            params![existing.id],
+        )?;
+
         tx.execute(
             "UPDATE media_items
              SET rel_path = ?1,
@@ -206,10 +240,22 @@ fn update_existing_scanned_file(
                  created_at_ms = ?5,
                  blake3_partial = ?6,
                  blake3_full = NULL,
+                 dhash64 = NULL,
+                 width = NULL,
+                 height = NULL,
+                 duration_ms = NULL,
+                 codec = NULL,
+                 bitrate = NULL,
                  status = 'ok',
                  error_reason = NULL,
-                 ai_status = ?7
-             WHERE id = ?8",
+                 ai_status = ?7,
+                 music_status = ?8,
+                 music_signature_blob = NULL,
+                 music_title = NULL,
+                 music_artist = NULL,
+                 ocr_text = NULL,
+                 thumb_rel_path = NULL
+             WHERE id = ?9",
             params![
                 file.rel_path,
                 file.media_type.as_str(),
@@ -218,6 +264,7 @@ fn update_existing_scanned_file(
                 file.created_at_ms,
                 file.blake3_partial,
                 AiStatus::Pending.as_str(),
+                MusicStatus::Pending.as_str(),
                 existing.id,
             ],
         )?;
@@ -245,7 +292,7 @@ fn update_existing_scanned_file(
 }
 
 fn insert_new_scanned_file(tx: &rusqlite::Transaction<'_>, file: &ScannedFile) -> DbResult<()> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO media_items (
             root_id,
             rel_path,
@@ -257,18 +304,18 @@ fn insert_new_scanned_file(tx: &rusqlite::Transaction<'_>, file: &ScannedFile) -
             status,
             error_reason
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ok', NULL)",
-        params![
-            file.root_id,
-            file.rel_path,
-            file.media_type.as_str(),
-            file.size_bytes,
-            file.mtime_ns,
-            file.created_at_ms,
-            file.blake3_partial,
-        ],
     )?;
+    stmt.execute(params![
+        file.root_id,
+        file.rel_path,
+        file.media_type.as_str(),
+        file.size_bytes,
+        file.mtime_ns,
+        file.created_at_ms,
+        file.blake3_partial,
+    ])?;
     let media_id = tx.last_insert_rowid();
-    sync_media_fts(tx, media_id)
+    insert_new_media_fts(tx, media_id, &file.rel_path)
 }
 
 pub fn reconcile_library(db: &Database, resolver: &dyn VolumeResolver) -> FsResult<SyncReport> {
@@ -352,6 +399,9 @@ pub fn reconcile_library(db: &Database, resolver: &dyn VolumeResolver) -> FsResu
     let circuit_breaker = evaluate_circuit_breaker(unresolved_missing.len(), total_active);
     let circuit_breaker_tripped = circuit_breaker.is_some();
 
+    let mut stale_thumb_rel_paths: Vec<String> = Vec::new();
+    let mut removed_usearch_keys: Vec<i64> = Vec::new();
+
     let (added, updated, restored, moved_count, marked_missing, errors_recorded) =
         db.with_transaction(|tx| {
             let mut moved_count = 0usize;
@@ -379,7 +429,13 @@ pub fn reconcile_library(db: &Database, resolver: &dyn VolumeResolver) -> FsResu
             for file in &all_modified {
                 let lookup_key = (file.root_id, rel_path_key(&file.rel_path));
                 if let Some(existing) = existing_by_key.get(&lookup_key) {
-                    update_existing_scanned_file(tx, existing, file)?;
+                    update_existing_scanned_file(
+                        tx,
+                        existing,
+                        file,
+                        &mut stale_thumb_rel_paths,
+                        &mut removed_usearch_keys,
+                    )?;
                 } else {
                     insert_new_scanned_file(tx, file)?;
                 }
@@ -390,7 +446,13 @@ pub fn reconcile_library(db: &Database, resolver: &dyn VolumeResolver) -> FsResu
             for file in &all_restored {
                 let lookup_key = (file.root_id, rel_path_key(&file.rel_path));
                 if let Some(existing) = existing_by_key.get(&lookup_key) {
-                    update_existing_scanned_file(tx, existing, file)?;
+                    update_existing_scanned_file(
+                        tx,
+                        existing,
+                        file,
+                        &mut stale_thumb_rel_paths,
+                        &mut removed_usearch_keys,
+                    )?;
                 } else {
                     insert_new_scanned_file(tx, file)?;
                 }
@@ -452,21 +514,18 @@ pub fn reconcile_library(db: &Database, resolver: &dyn VolumeResolver) -> FsResu
                         ],
                     )?;
                     let media_id = tx.last_insert_rowid();
-                    sync_media_fts(tx, media_id)?;
+                    insert_new_media_fts(tx, media_id, &entry.rel_path)?;
                 }
                 errors_recorded += 1;
             }
 
             let mut marked_missing = 0usize;
             if !circuit_breaker_tripped {
+                let mut missing_stmt = tx.prepare_cached(
+                    "UPDATE media_items SET status = 'missing' WHERE id = ?1",
+                )?;
                 for missing in &unresolved_missing {
-                    tx.execute(
-                        "UPDATE media_items
-                         SET status = 'missing'
-                         WHERE id = ?1",
-                        params![missing.id],
-                    )?;
-                    sync_media_fts(tx, missing.id)?;
+                    missing_stmt.execute(params![missing.id])?;
                     marked_missing += 1;
                 }
             }
@@ -494,6 +553,8 @@ pub fn reconcile_library(db: &Database, resolver: &dyn VolumeResolver) -> FsResu
         dir_errors,
         circuit_breaker_tripped,
         circuit_breaker,
+        stale_thumb_rel_paths,
+        removed_usearch_keys,
     })
 }
 
@@ -539,6 +600,8 @@ pub fn purge_missing_items(
         return Ok(PurgeMissingReport {
             purged_count: 0,
             backup: None,
+            purged_thumb_rel_paths: Vec::new(),
+            purged_usearch_keys: Vec::new(),
         });
     }
 
@@ -570,18 +633,53 @@ pub fn purge_missing_items(
             ));
         }
 
+        let purged_thumb_rel_paths = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT thumb_rel_path
+                 FROM media_items
+                 WHERE status = 'missing'
+                   AND thumb_rel_path IS NOT NULL
+                   AND thumb_rel_path != ''
+                 ORDER BY thumb_rel_path ASC",
+            )?;
+            let rows = stmt.query_map(params![], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let purged_usearch_keys = {
+            let mut stmt = tx.prepare(
+                "SELECT mf.usearch_key
+                 FROM media_frames mf
+                 INNER JOIN media_items m ON m.id = mf.media_id
+                 WHERE m.status = 'missing'
+                 ORDER BY mf.usearch_key ASC",
+            )?;
+            let rows = stmt.query_map(params![], |r| r.get::<_, i64>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
         let deleted = tx.execute("DELETE FROM media_items WHERE status = 'missing'", params![])?;
-        Ok(deleted)
+        Ok((deleted, purged_thumb_rel_paths, purged_usearch_keys))
     });
 
     if let Some(err) = domain_err {
         return Err(err);
     }
 
-    let purged_count = tx_res?;
+    let (purged_count, purged_thumb_rel_paths, purged_usearch_keys) = tx_res?;
     Ok(PurgeMissingReport {
         purged_count,
         backup: Some(backup),
+        purged_thumb_rel_paths,
+        purged_usearch_keys,
     })
 }
 
@@ -1081,49 +1179,135 @@ mod tests {
 
         assert_eq!(reconcile_library(&db, &resolver).unwrap().added, 1);
 
-        // Define blake3_full, ai_status = completed e altera mtime_ns na BD para forçar re-verificação sem alterar conteúdo.
+        // Define metadados, música, OCR, miniatura, frames e faces; altera mtime_ns para testar touch sem alteração de conteúdo.
         let item_id: i64 = db
             .with_transaction(|tx| {
                 let id: i64 =
                     tx.query_row("SELECT id FROM media_items LIMIT 1", params![], |r| r.get(0))?;
                 tx.execute(
                     "UPDATE media_items
-                     SET blake3_full = 'fullhash-old', ai_status = 'completed', mtime_ns = mtime_ns - 5000
+                     SET blake3_full = 'fullhash-old',
+                         dhash64 = 12345,
+                         width = 1920,
+                         height = 1080,
+                         duration_ms = 30000,
+                         codec = 'h264',
+                         bitrate = 500000,
+                         ai_status = 'completed',
+                         music_status = 'matched',
+                         music_signature_blob = X'CAFE',
+                         music_title = 'Cancao Antiga',
+                         music_artist = 'Artista Antigo',
+                         ocr_text = 'Texto Antigo',
+                         thumb_rel_path = 'thumbs/aa/bb/aabbccdd.webp',
+                         mtime_ns = mtime_ns - 5000
                      WHERE id = ?1",
                     params![id],
                 )?;
+                tx.execute(
+                    "INSERT INTO media_frames (media_id, timestamp_ms, usearch_key) VALUES (?1, 0, 777)",
+                    params![id],
+                )?;
+                let frame_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO frame_vectors (frame_id, vector_f16_blob) VALUES (?1, ?2)",
+                    params![frame_id, vec![1u8; crate::db::SIGLIP_VECTOR_F16_BYTES]],
+                )?;
+                tx.execute(
+                    "INSERT INTO face_detections (media_id, frame_ms, bbox_json, det_score, embedding_blob)
+                     VALUES (?1, 0, '[0,0,64,64]', 0.95, X'0102')",
+                    params![id],
+                )?;
+                sync_media_fts(tx, id)?;
                 Ok(id)
             })
             .unwrap();
 
         let touch_report = reconcile_library(&db, &resolver).unwrap();
         assert_eq!(touch_report.updated, 1);
+        assert!(touch_report.stale_thumb_rel_paths.is_empty());
+        assert!(touch_report.removed_usearch_keys.is_empty());
 
         db.with_conn(|conn| {
-            let (full, ai): (Option<String>, String) = conn.query_row(
-                "SELECT blake3_full, ai_status FROM media_items WHERE id = ?1",
-                params![item_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let (full, ai, music, thumb): (Option<String>, String, String, Option<String>) = conn
+                .query_row(
+                    "SELECT blake3_full, ai_status, music_status, thumb_rel_path FROM media_items WHERE id = ?1",
+                    params![item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
             assert_eq!(full.as_deref(), Some("fullhash-old"));
             assert_eq!(ai, "completed");
+            assert_eq!(music, "matched");
+            assert_eq!(thumb.as_deref(), Some("thumbs/aa/bb/aabbccdd.webp"));
             Ok(())
         })
         .unwrap();
 
-        // Agora altera conteúdo real -> limpa blake3_full e repõe ai_status = pending.
+        // Agora altera conteúdo real -> limpa metadados derivados, música, OCR, miniatura, frames e faces.
         std::fs::write(&file_path, b"versao-2-maior-conteudo").unwrap();
         let content_report = reconcile_library(&db, &resolver).unwrap();
         assert_eq!(content_report.updated, 1);
+        assert_eq!(
+            content_report.stale_thumb_rel_paths,
+            vec!["thumbs/aa/bb/aabbccdd.webp".to_owned()]
+        );
+        assert_eq!(content_report.removed_usearch_keys, vec![777]);
 
         db.with_conn(|conn| {
-            let (full, ai): (Option<String>, String) = conn.query_row(
-                "SELECT blake3_full, ai_status FROM media_items WHERE id = ?1",
+            struct ResetRow {
+                full: Option<String>,
+                ai: String,
+                music: String,
+                title: Option<String>,
+                ocr: Option<String>,
+                thumb: Option<String>,
+                width: Option<i64>,
+                dhash: Option<i64>,
+            }
+            let row = conn.query_row(
+                "SELECT blake3_full, ai_status, music_status, music_title, ocr_text, thumb_rel_path, width, dhash64
+                 FROM media_items WHERE id = ?1",
                 params![item_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(ResetRow {
+                        full: r.get(0)?,
+                        ai: r.get(1)?,
+                        music: r.get(2)?,
+                        title: r.get(3)?,
+                        ocr: r.get(4)?,
+                        thumb: r.get(5)?,
+                        width: r.get(6)?,
+                        dhash: r.get(7)?,
+                    })
+                },
             )?;
-            assert_eq!(full, None);
-            assert_eq!(ai, "pending");
+            assert_eq!(row.full, None);
+            assert_eq!(row.ai, "pending");
+            assert_eq!(row.music, "pending");
+            assert_eq!(row.title, None);
+            assert_eq!(row.ocr, None);
+            assert_eq!(row.thumb, None);
+            assert_eq!(row.width, None);
+            assert_eq!(row.dhash, None);
+
+            let frames_left: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM media_frames WHERE media_id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )?;
+            let faces_left: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM face_detections WHERE media_id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )?;
+            let old_fts_hits: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'antigo'",
+                params![],
+                |r| r.get(0),
+            )?;
+            assert_eq!(frames_left, 0);
+            assert_eq!(faces_left, 0);
+            assert_eq!(old_fts_hits, 0);
             Ok(())
         })
         .unwrap();
@@ -1209,13 +1393,23 @@ mod tests {
                  VALUES (?1, 'erro.jpg', 'image', 0, 1, 1, 'error', 'Falha I/O')",
                 params![root.id],
             )?;
-            for (name, media_type) in [("falta1.jpg", "image"), ("falta2.mp4", "video")] {
+            for (idx, (name, media_type, thumb)) in [
+                ("falta1.jpg", "image", "thumbs/11/22/11223344.webp"),
+                ("falta2.mp4", "video", "thumbs/33/44/33445566.webp"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 tx.execute(
-                    "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, status)
-                     VALUES (?1, ?2, ?3, 100, 1, 1, 'missing')",
-                    params![root.id, name, media_type],
+                    "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, status, thumb_rel_path)
+                     VALUES (?1, ?2, ?3, 100, 1, 1, 'missing', ?4)",
+                    params![root.id, name, media_type, thumb],
                 )?;
                 let id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO media_frames (media_id, timestamp_ms, usearch_key) VALUES (?1, 0, ?2)",
+                    params![id, 500 + idx as i64],
+                )?;
                 sync_media_fts(tx, id)?;
             }
             Ok(())
@@ -1253,6 +1447,14 @@ mod tests {
         // Purga confirmada com sucesso: cria backup prévio com os 2 registos e apaga-os da BD ativa.
         let report = purge_missing_items(&db, &backup_dir, true, 2).unwrap();
         assert_eq!(report.purged_count, 2);
+        assert_eq!(
+            report.purged_thumb_rel_paths,
+            vec![
+                "thumbs/11/22/11223344.webp".to_owned(),
+                "thumbs/33/44/33445566.webp".to_owned(),
+            ]
+        );
+        assert_eq!(report.purged_usearch_keys, vec![500, 501]);
         let backup_info = report.backup.expect("backup preventivo obrigatório");
         assert!(Path::new(&backup_info.path).is_file());
 

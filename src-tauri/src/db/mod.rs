@@ -142,6 +142,20 @@ fn extract_file_name(rel_path: &str) -> &str {
     }
 }
 
+pub(crate) fn insert_new_media_fts(
+    conn: &Connection,
+    media_id: i64,
+    rel_path: &str,
+) -> DbResult<()> {
+    let file_name = extract_file_name(rel_path);
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO media_fts (rowid, file_name, tags_text, music_title, music_artist, ocr_text)
+         VALUES (?1, ?2, '', '', '', '')",
+    )?;
+    stmt.execute(params![media_id, file_name])?;
+    Ok(())
+}
+
 pub fn sync_media_fts(conn: &Connection, media_id: i64) -> DbResult<()> {
     struct FtsMediaRow {
         rel_path: String,
@@ -150,22 +164,22 @@ pub fn sync_media_fts(conn: &Connection, media_id: i64) -> DbResult<()> {
         ocr_text: Option<String>,
     }
 
-    let item = conn
-        .query_row(
+    let item = {
+        let mut stmt = conn.prepare_cached(
             "SELECT rel_path, music_title, music_artist, ocr_text
              FROM media_items
              WHERE id = ?1",
-            params![media_id],
-            |row| {
-                Ok(FtsMediaRow {
-                    rel_path: row.get(0)?,
-                    music_title: row.get(1)?,
-                    music_artist: row.get(2)?,
-                    ocr_text: row.get(3)?,
-                })
-            },
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![media_id], |row| {
+            Ok(FtsMediaRow {
+                rel_path: row.get(0)?,
+                music_title: row.get(1)?,
+                music_artist: row.get(2)?,
+                ocr_text: row.get(3)?,
+            })
+        })
+        .optional()?
+    };
 
     let Some(FtsMediaRow {
         rel_path,
@@ -180,37 +194,40 @@ pub fn sync_media_fts(conn: &Connection, media_id: i64) -> DbResult<()> {
         ));
     };
 
-    let mut stmt = conn.prepare(
-        "SELECT t.name
-         FROM media_tags mt
-         INNER JOIN tags t ON t.id = mt.tag_id
-         WHERE mt.media_id = ?1
-         ORDER BY t.norm_name ASC, t.id ASC",
-    )?;
-    let rows = stmt.query_map(params![media_id], |row| row.get::<_, String>(0))?;
-    let mut tag_names = Vec::new();
-    for row in rows {
-        tag_names.push(row?);
-    }
-    let tags_text = tag_names.join(" ");
+    let tags_text = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.name
+             FROM media_tags mt
+             INNER JOIN tags t ON t.id = mt.tag_id
+             WHERE mt.media_id = ?1
+             ORDER BY t.norm_name ASC, t.id ASC",
+        )?;
+        let rows = stmt.query_map(params![media_id], |row| row.get::<_, String>(0))?;
+        let mut tag_names = Vec::new();
+        for row in rows {
+            tag_names.push(row?);
+        }
+        tag_names.join(" ")
+    };
     let file_name = extract_file_name(&rel_path);
 
     // Savepoint garante atomicidade do par DELETE + INSERT dentro ou fora de transação.
     conn.execute_batch("SAVEPOINT sync_media_fts;")?;
     let update = (|| -> DbResult<()> {
-        conn.execute("DELETE FROM media_fts WHERE rowid = ?1", params![media_id])?;
-        conn.execute(
+        let mut del_stmt = conn.prepare_cached("DELETE FROM media_fts WHERE rowid = ?1")?;
+        del_stmt.execute(params![media_id])?;
+        let mut ins_stmt = conn.prepare_cached(
             "INSERT INTO media_fts (rowid, file_name, tags_text, music_title, music_artist, ocr_text)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                media_id,
-                file_name,
-                tags_text,
-                music_title.as_deref().unwrap_or(""),
-                music_artist.as_deref().unwrap_or(""),
-                ocr_text.as_deref().unwrap_or(""),
-            ],
         )?;
+        ins_stmt.execute(params![
+            media_id,
+            file_name,
+            tags_text,
+            music_title.as_deref().unwrap_or(""),
+            music_artist.as_deref().unwrap_or(""),
+            ocr_text.as_deref().unwrap_or(""),
+        ])?;
         Ok(())
     })();
 

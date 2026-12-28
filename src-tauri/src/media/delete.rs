@@ -1,22 +1,23 @@
 //! Eliminação segura isolada exclusivamente via Reciclagem (`trash`), com `DeleteGuard` e pré-visualização de impacto.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::fs::volume::VolumeResolver;
 use crate::media::thumbs::{ThumbCleanupReport, cleanup_unreferenced_thumbnails};
 use crate::media::{
-    MediaError, MediaErrorCode, MediaResult, resolve_verified_media_path,
-    strip_extended_length_prefix,
+    MediaError, MediaErrorCode, MediaResult, VerifiedRootCache,
+    resolve_verified_media_path_with_cache, strip_extended_length_prefix,
 };
 
 const SMALL_FILE_FULL_HASH_THRESHOLD_BYTES: i64 = 131_072;
+const SQLITE_IN_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct DeleteGuard {
@@ -92,12 +93,8 @@ pub struct DeleteReport {
     pub deleted_ids: Vec<i64>,
     pub failed: Vec<DeleteItemFailure>,
     pub thumbs_cleanup: ThumbCleanupReport,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ExactDuplicateKey {
-    Full(String),
-    SmallPartial { size_bytes: i64, partial: String },
+    #[serde(default)]
+    pub removed_usearch_keys: Vec<i64>,
 }
 
 fn validate_unique_non_empty_ids(media_ids: &[i64]) -> MediaResult<HashSet<i64>> {
@@ -135,31 +132,38 @@ pub fn preview_delete_media(db: &Database, media_ids: &[i64]) -> MediaResult<Del
 
     let mut items = Vec::with_capacity(media_ids.len());
     let mut total_bytes: i64 = 0;
-    let mut candidate_keys: HashSet<ExactDuplicateKey> = HashSet::new();
+    let mut candidate_hashes: HashSet<String> = HashSet::new();
 
     let mut missing_id: Option<i64> = None;
     let affected_duplicate_groups = db.with_conn(|conn| {
-        for &media_id in media_ids {
-            let row = conn
-                .query_row(
-                    "SELECT id, rel_path, size_bytes, status, blake3_partial, blake3_full
-                     FROM media_items
-                     WHERE id = ?1",
-                    params![media_id],
-                    |r| {
-                        Ok(PreviewRow {
-                            id: r.get(0)?,
-                            rel_path: r.get(1)?,
-                            size_bytes: r.get(2)?,
-                            status: r.get(3)?,
-                            blake3_partial: r.get(4)?,
-                            blake3_full: r.get(5)?,
-                        })
-                    },
-                )
-                .optional()?;
+        let mut by_id: HashMap<i64, PreviewRow> = HashMap::with_capacity(media_ids.len());
+        for chunk in media_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, rel_path, size_bytes, status, blake3_partial, blake3_full
+                 FROM media_items
+                 WHERE id IN ({placeholders})"
+            );
+            let query_params: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(query_params.iter()), |r| {
+                Ok(PreviewRow {
+                    id: r.get(0)?,
+                    rel_path: r.get(1)?,
+                    size_bytes: r.get(2)?,
+                    status: r.get(3)?,
+                    blake3_partial: r.get(4)?,
+                    blake3_full: r.get(5)?,
+                })
+            })?;
+            for row in rows {
+                let row = row?;
+                by_id.insert(row.id, row);
+            }
+        }
 
-            let Some(row) = row else {
+        for &media_id in media_ids {
+            let Some(row) = by_id.remove(&media_id) else {
                 missing_id = Some(media_id);
                 return Ok(0usize);
             };
@@ -172,54 +176,40 @@ pub fn preview_delete_media(db: &Database, media_ids: &[i64]) -> MediaResult<Del
             });
 
             if row.status == "ok" {
-                if let Some(full) = row.blake3_full.filter(|h| !h.is_empty()) {
-                    candidate_keys.insert(ExactDuplicateKey::Full(full));
-                } else if row.size_bytes <= SMALL_FILE_FULL_HASH_THRESHOLD_BYTES
-                    && let Some(partial) = row.blake3_partial.filter(|h| !h.is_empty())
-                {
-                    candidate_keys.insert(ExactDuplicateKey::SmallPartial {
-                        size_bytes: row.size_bytes,
-                        partial,
+                let exact_hash = row
+                    .blake3_full
+                    .filter(|h| !h.is_empty())
+                    .or_else(|| {
+                        (row.size_bytes <= SMALL_FILE_FULL_HASH_THRESHOLD_BYTES)
+                            .then_some(row.blake3_partial)
+                            .flatten()
+                            .filter(|h| !h.is_empty())
                     });
+                if let Some(hash) = exact_hash {
+                    candidate_hashes.insert(hash);
                 }
             }
         }
 
         let mut fully_deleted_groups = 0usize;
-        for key in &candidate_keys {
-            let group_ids: Vec<i64> = match key {
-                ExactDuplicateKey::Full(full_hash) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM media_items WHERE status = 'ok' AND blake3_full = ?1",
-                    )?;
-                    let rows = stmt.query_map(params![full_hash], |r| r.get::<_, i64>(0))?;
-                    let mut ids = Vec::new();
-                    for id in rows {
-                        ids.push(id?);
-                    }
-                    ids
-                }
-                ExactDuplicateKey::SmallPartial {
-                    size_bytes,
-                    partial,
-                } => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id
-                         FROM media_items
-                         WHERE status = 'ok'
-                           AND blake3_full IS NULL
-                           AND size_bytes = ?1
-                           AND blake3_partial = ?2",
-                    )?;
-                    let rows = stmt.query_map(params![size_bytes, partial], |r| r.get::<_, i64>(0))?;
-                    let mut ids = Vec::new();
-                    for id in rows {
-                        ids.push(id?);
-                    }
-                    ids
-                }
-            };
-
+        let mut group_stmt = conn.prepare_cached(
+            "SELECT id
+             FROM media_items
+             WHERE status = 'ok'
+               AND (
+                 blake3_full = ?1
+                 OR (blake3_full IS NULL AND size_bytes <= ?2 AND blake3_partial = ?1)
+               )",
+        )?;
+        for hash in &candidate_hashes {
+            let rows = group_stmt.query_map(
+                params![hash, SMALL_FILE_FULL_HASH_THRESHOLD_BYTES],
+                |r| r.get::<_, i64>(0),
+            )?;
+            let mut group_ids = Vec::new();
+            for id in rows {
+                group_ids.push(id?);
+            }
             if group_ids.len() >= 2 && group_ids.iter().all(|id| selected_set.contains(id)) {
                 fully_deleted_groups += 1;
             }
@@ -273,15 +263,17 @@ pub fn delete_media_items(
     let mut deleted_ids = Vec::new();
     let mut failed = Vec::new();
     let mut candidate_thumbs = Vec::new();
+    let mut root_cache = VerifiedRootCache::new();
 
     for media_id in media_ids {
-        let resolved = match resolve_verified_media_path(db, resolver, media_id) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                failed.push(DeleteItemFailure { media_id, error });
-                continue;
-            }
-        };
+        let resolved =
+            match resolve_verified_media_path_with_cache(db, resolver, media_id, &mut root_cache) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    failed.push(DeleteItemFailure { media_id, error });
+                    continue;
+                }
+            };
 
         let target_path = strip_extended_length_prefix(&resolved.canonical_path);
         match trash_backend.move_to_trash(&target_path) {
@@ -308,22 +300,44 @@ pub fn delete_media_items(
         }
     }
 
+    let mut removed_usearch_keys = Vec::new();
     if !deleted_ids.is_empty() {
         db.with_transaction(|tx| {
-            let mut stmt = tx.prepare("DELETE FROM media_items WHERE id = ?1")?;
+            let mut key_stmt = tx.prepare_cached(
+                "SELECT usearch_key FROM media_frames WHERE media_id = ?1 ORDER BY usearch_key ASC",
+            )?;
             for &id in &deleted_ids {
-                stmt.execute(params![id])?;
+                let rows = key_stmt.query_map(params![id], |r| r.get::<_, i64>(0))?;
+                for key in rows {
+                    removed_usearch_keys.push(key?);
+                }
+            }
+
+            let mut del_stmt = tx.prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
+            for &id in &deleted_ids {
+                del_stmt.execute(params![id])?;
             }
             Ok(())
         })?;
     }
 
-    let thumbs_cleanup = cleanup_unreferenced_thumbnails(db, thumbs_root, &candidate_thumbs)?;
+    let thumbs_cleanup = match cleanup_unreferenced_thumbnails(db, thumbs_root, &candidate_thumbs) {
+        Ok(report) => report,
+        Err(err) => ThumbCleanupReport {
+            checked: candidate_thumbs.len(),
+            deleted: 0,
+            retained_in_use: 0,
+            missing_on_disk: 0,
+            failed: candidate_thumbs.len(),
+            errors: vec![err.to_string()],
+        },
+    };
 
     Ok(DeleteReport {
         deleted_ids,
         failed,
         thumbs_cleanup,
+        removed_usearch_keys,
     })
 }
 
@@ -442,6 +456,30 @@ mod tests {
         assert!(p_all.deletes_all_copies_of_duplicate_group);
         assert_eq!(p_all.affected_duplicate_groups, 2);
 
+        // Grupo duplicado pequeno (<= 131_072) misto: 1 com blake3_full preenchido e 1 com blake3_full NULL.
+        let (mixed_a, mixed_b) = db
+            .with_transaction(|tx| {
+                let root_id: i64 =
+                    tx.query_row("SELECT id FROM library_roots LIMIT 1", params![], |r| r.get(0))?;
+                tx.execute(
+                    "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, blake3_partial, blake3_full)
+                     VALUES (?1, 'm1.jpg', 'image', 4096, 1, 1, 'mixed_small_hash', 'mixed_small_hash')",
+                    params![root_id],
+                )?;
+                let mixed_a = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, blake3_partial, blake3_full)
+                     VALUES (?1, 'm2.jpg', 'image', 4096, 1, 1, 'mixed_small_hash', NULL)",
+                    params![root_id],
+                )?;
+                let mixed_b = tx.last_insert_rowid();
+                Ok((mixed_a, mixed_b))
+            })
+            .unwrap();
+        let p_mixed = preview_delete_media(&db, &[mixed_a, mixed_b]).unwrap();
+        assert!(p_mixed.deletes_all_copies_of_duplicate_group);
+        assert_eq!(p_mixed.affected_duplicate_groups, 1);
+
         // Seleção vazia e duplicados rejeitados.
         assert_eq!(
             preview_delete_media(&db, &[]).unwrap_err().code,
@@ -494,6 +532,10 @@ mod tests {
                     params![root_id, shared_thumb_rel],
                 )?;
                 let id_b = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO media_frames (media_id, timestamp_ms, usearch_key) VALUES (?1, 0, 901)",
+                    params![id_b],
+                )?;
                 sync_media_fts(tx, id_b)?;
 
                 tx.execute(
@@ -624,7 +666,7 @@ mod tests {
             .unwrap();
         assert_eq!(fts_a, 0);
 
-        // 5. Eliminar último item (id_b) que referencia a miniatura partilhada apaga o .webp.
+        // 5. Eliminar último item (id_b) que referencia a miniatura partilhada apaga o .webp e reporta usearch_key.
         let rep2 = delete_media_items(
             &db,
             &resolver,
@@ -636,8 +678,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep2.deleted_ids, vec![id_b]);
+        assert_eq!(rep2.removed_usearch_keys, vec![901]);
         assert_eq!(rep2.thumbs_cleanup.deleted, 1);
+        assert_eq!(rep2.thumbs_cleanup.failed, 0);
         assert!(!shared_thumb_abs.exists());
+
+        // 5b. Falha ao remover miniatura não impede devolução de Ok(DeleteReport) com deleted_ids.
+        let file_c = root_dir.join("c.jpg");
+        std::fs::write(&file_c, b"bytes-c").unwrap();
+        let bad_thumb_rel = build_thumb_rel_path("ccddeeff00112233").unwrap();
+        let bad_thumb_abs = resolve_thumb_abs_path(&thumbs_root, &bad_thumb_rel).unwrap();
+        std::fs::create_dir_all(&bad_thumb_abs).unwrap(); // diretoria em vez de ficheiro força falha na limpeza
+        let id_c = db
+            .with_transaction(|tx| {
+                let root_id: i64 =
+                    tx.query_row("SELECT id FROM library_roots LIMIT 1", params![], |r| r.get(0))?;
+                tx.execute(
+                    "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, thumb_rel_path)
+                     VALUES (?1, 'c.jpg', 'image', 7, 1, 1, ?2)",
+                    params![root_id, bad_thumb_rel],
+                )?;
+                Ok(tx.last_insert_rowid())
+            })
+            .unwrap();
+        let rep_c = delete_media_items(
+            &db,
+            &resolver,
+            &locked_guard,
+            &trash_ok,
+            &thumbs_root,
+            vec![id_c],
+            1,
+        )
+        .unwrap();
+        assert_eq!(rep_c.deleted_ids, vec![id_c]);
+        assert_eq!(rep_c.thumbs_cleanup.failed, 1);
+        assert!(!rep_c.thumbs_cleanup.errors.is_empty());
 
         // 6. Caminho com traversal e symlink são bloqueados antes de qualquer chamada ao trash.
         let outside_file = dir.path().join("outside.jpg");

@@ -1,7 +1,7 @@
 //! Orquestrador unificado de pesquisa FTS5 e Visual IA com filtros combináveis
 //! Pessoas + Etiquetas (`AND`), agregação multi-fotograma por `media_id`, ordenação e paginação.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use rusqlite::{Row, params_from_iter, types::Value};
@@ -11,10 +11,11 @@ use crate::db::{Database, MediaType};
 use crate::search::{
     DEFAULT_SEARCH_LIMIT, DEFAULT_VECTOR_CANDIDATES, MAX_SEARCH_LIMIT, SearchError,
     SearchErrorCode, SearchFilters, SearchResult, TextEmbedder, VectorIndex,
-    append_person_and_tag_filters, build_fts_match_query, search_fts,
+    append_person_and_tag_filters, build_fts_match_query,
 };
 
 const SQLITE_IN_CHUNK_SIZE: usize = 500;
+const VISUAL_AI_CANDIDATE_BUDGET: usize = MAX_SEARCH_LIMIT * 2;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -130,50 +131,6 @@ fn execute_fts_search(
 ) -> SearchResult<(usize, Vec<SearchHit>)> {
     if let Some(match_query) = build_fts_match_query(&request.query) {
         let sort = request.sort.unwrap_or(SearchSort::Relevance);
-        if sort == SearchSort::Relevance {
-            let (total_matched, fts_matches) =
-                search_fts(db, &request.query, &request.filters, limit, offset)?;
-            if fts_matches.is_empty() {
-                return Ok((total_matched, Vec::new()));
-            }
-
-            let mut by_id: HashMap<i64, SearchHit> = db.with_conn(|conn| {
-                let mut map = HashMap::with_capacity(fts_matches.len());
-                for chunk in fts_matches.chunks(SQLITE_IN_CHUNK_SIZE) {
-                    let placeholders = vec!["?"; chunk.len()].join(", ");
-                    let sql = format!(
-                        "SELECT m.id, m.root_id, m.rel_path, m.media_type, m.size_bytes, \
-                                m.mtime_ns, m.created_at_ms, m.width, m.height, \
-                                m.duration_ms, m.thumb_rel_path \
-                         FROM media_items m \
-                         WHERE m.id IN ({placeholders}) AND m.status = 'ok'"
-                    );
-                    let params: Vec<Value> = chunk
-                        .iter()
-                        .map(|m| Value::Integer(m.media_id))
-                        .collect();
-                    let mut stmt = conn.prepare(&sql)?;
-                    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-                        read_media_hit_from_row(row, 0, None, None)
-                    })?;
-                    for row in rows {
-                        let hit = row?;
-                        map.insert(hit.media_id, hit);
-                    }
-                }
-                Ok(map)
-            })?;
-
-            let mut items = Vec::with_capacity(fts_matches.len());
-            for matched in fts_matches {
-                if let Some(mut hit) = by_id.remove(&matched.media_id) {
-                    hit.score = Some(matched.bm25_score as f32);
-                    items.push(hit);
-                }
-            }
-            return Ok((total_matched, items));
-        }
-
         let order_clause = order_by_sql(sort, true);
         let result = db.with_conn(|conn| {
             let mut base_sql = String::from(
@@ -305,11 +262,46 @@ fn execute_visual_ai_search(
     }
 
     let query_embedding = embedder.encode_text(&request.query)?;
-    let oversampled = DEFAULT_VECTOR_CANDIDATES
-        .max(offset.saturating_add(limit).saturating_mul(6))
+    // Orçamento fixo independente de offset garante total_matched e páginas estáveis sob qualquer ordenação.
+    let candidate_budget = DEFAULT_VECTOR_CANDIDATES
+        .max(VISUAL_AI_CANDIDATE_BUDGET)
         .min(index_len);
 
-    let candidates = index.search(&query_embedding, oversampled)?;
+    let has_filters =
+        !request.filters.person_ids.is_empty() || !request.filters.tag_ids.is_empty();
+    let candidates = if has_filters {
+        let allowed_keys: HashSet<u64> = db.with_conn(|conn| {
+            let mut sql = String::from(
+                "SELECT mf.usearch_key \
+                 FROM media_frames mf \
+                 INNER JOIN media_items m ON m.id = mf.media_id \
+                 WHERE m.status = 'ok'",
+            );
+            let mut params = Vec::new();
+            append_person_and_tag_filters(&mut sql, &mut params, "m", &request.filters);
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+                row.get::<_, i64>(0)
+            })?;
+            let mut set = HashSet::new();
+            for row in rows {
+                if let Ok(key) = u64::try_from(row?) {
+                    set.insert(key);
+                }
+            }
+            Ok(set)
+        })?;
+
+        if allowed_keys.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let k = candidate_budget.min(allowed_keys.len());
+        index.filtered_search(&query_embedding, k, |key| allowed_keys.contains(&key))?
+    } else {
+        index.search(&query_embedding, candidate_budget)?
+    };
     if candidates.is_empty() {
         return Ok((0, Vec::new()));
     }
@@ -801,6 +793,116 @@ mod tests {
         .unwrap();
         assert_eq!(filtered.total_matched, 1);
         assert_eq!(filtered.items[0].media_id, ids.video_id);
+
+        // Paginação em Visual IA com ordenação não-relevância mantém total_matched estável e páginas disjuntas.
+        let page0 = execute_search(
+            &db,
+            Some(&index),
+            Some(&embedder),
+            &SearchRequest {
+                mode: SearchMode::VisualAi,
+                query: "praia".to_owned(),
+                filters: SearchFilters::default(),
+                sort: Some(SearchSort::CreatedDesc),
+                limit: Some(1),
+                offset: Some(0),
+            },
+        )
+        .unwrap();
+        let page1 = execute_search(
+            &db,
+            Some(&index),
+            Some(&embedder),
+            &SearchRequest {
+                mode: SearchMode::VisualAi,
+                query: "praia".to_owned(),
+                filters: SearchFilters::default(),
+                sort: Some(SearchSort::CreatedDesc),
+                limit: Some(1),
+                offset: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(page0.total_matched, 2);
+        assert_eq!(page1.total_matched, 2);
+        assert_eq!(page0.items[0].media_id, ids.video_id);
+        assert_eq!(page1.items[0].media_id, ids.photo_id);
+    }
+
+    #[test]
+    fn visual_ai_filtered_search_finds_low_rank_match_beyond_distractors() {
+        let db = Database::open_in_memory().unwrap();
+        let (target_id, target_person) = db
+            .with_transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO library_roots (volume_guid, mount_path, label) VALUES ('v1', 'C:\\Lib', 'Lib')",
+                    params![],
+                )?;
+                let root_id = tx.last_insert_rowid();
+                tx.execute("INSERT INTO persons (name, state) VALUES ('Carla', 'named')", params![])?;
+                let person_id = tx.last_insert_rowid();
+
+                // 60 itens distratores sem a pessoa filtrada.
+                for i in 1..=60_i64 {
+                    tx.execute(
+                        "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, status)
+                         VALUES (?1, ?2, 'image', 100, 1, ?3, 'ok')",
+                        params![root_id, format!("dist_{i}.jpg"), i * 10],
+                    )?;
+                    let mid = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO media_frames (media_id, timestamp_ms, usearch_key) VALUES (?1, 0, ?2)",
+                        params![mid, i],
+                    )?;
+                }
+
+                // Item alvo com a pessoa filtrada e similaridade inferior aos distratores.
+                tx.execute(
+                    "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, status)
+                     VALUES (?1, 'alvo.jpg', 'image', 100, 1, 9999, 'ok')",
+                    params![root_id],
+                )?;
+                let target_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO media_frames (media_id, timestamp_ms, usearch_key) VALUES (?1, 0, 1000)",
+                    params![target_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO media_person_manual (media_id, person_id) VALUES (?1, ?2)",
+                    params![target_id, person_id],
+                )?;
+                Ok((target_id, person_id))
+            })
+            .unwrap();
+
+        let index = VectorIndex::new_in_memory(128).unwrap();
+        for key in 1..=60_u64 {
+            index.upsert(key, &basis_vec(0)).unwrap();
+        }
+        index.upsert(1000, &mixed_vec(0.2, 0.98)).unwrap();
+
+        let embedder = StubEmbedder {
+            vector: basis_vec(0),
+        };
+        let resp = execute_search(
+            &db,
+            Some(&index),
+            Some(&embedder),
+            &SearchRequest {
+                mode: SearchMode::VisualAi,
+                query: "qualquer".to_owned(),
+                filters: SearchFilters {
+                    person_ids: vec![target_person],
+                    tag_ids: Vec::new(),
+                },
+                sort: Some(SearchSort::Relevance),
+                limit: Some(10),
+                offset: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.total_matched, 1);
+        assert_eq!(resp.items[0].media_id, target_id);
     }
 
     #[test]

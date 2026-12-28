@@ -1,10 +1,12 @@
 //! Extração de metadados (`ffprobe`), cache atómica de miniaturas WebP (`ffmpeg`), limpeza condicional e protocolo `galeria-thumb`.
 
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,9 @@ use crate::media::{
     THUMB_WEBP_QUALITY, configure_background_command, is_reparse_point, is_strict_subpath,
     resolve_verified_media_path, strip_extended_length_prefix,
 };
+use crate::worker::manager::{WindowsJobObject, attach_job_or_kill};
+
+pub const DEFAULT_MEDIA_SUBPROCESS_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +48,10 @@ pub struct ThumbCleanupReport {
     pub deleted: usize,
     pub retained_in_use: usize,
     pub missing_on_disk: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -332,6 +341,109 @@ fn parse_ffprobe_json(json_bytes: &[u8], media_type: MediaType) -> MediaResult<M
     })
 }
 
+fn run_command_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    binary_label: &str,
+) -> MediaResult<Output> {
+    let job = WindowsJobObject::new().map_err(|err| {
+        MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!("Falha ao preparar Job Object para {binary_label}."),
+            err.to_string(),
+        )
+    })?;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| {
+        let code = if err.kind() == ErrorKind::NotFound {
+            MediaErrorCode::BinaryNotFound
+        } else {
+            MediaErrorCode::ProcessFailed
+        };
+        MediaError::with_details(code, format!("Falha ao executar {binary_label}."), err.to_string())
+    })?;
+
+    attach_job_or_kill(&mut child, |c| job.assign_child(c)).map_err(|err| {
+        MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!("Falha ao associar {binary_label} ao Job Object."),
+            err.to_string(),
+        )
+    })?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+
+    // Fecha o Job Object antes de juntar threads para encerrar eventuais processos filhos.
+    drop(job);
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+
+    if timed_out {
+        return Err(MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!(
+                "{binary_label} excedeu o tempo limite de {} ms.",
+                timeout.as_millis()
+            ),
+            String::from_utf8_lossy(&stderr).trim().to_owned(),
+        ));
+    }
+
+    let Some(status) = status else {
+        return Err(MediaError::new(
+            MediaErrorCode::ProcessFailed,
+            format!("Não foi possível obter o estado de saída de {binary_label}."),
+        ));
+    };
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 pub fn probe_media_metadata(
     ffprobe_path: &Path,
     media_path: &Path,
@@ -358,14 +470,11 @@ pub fn probe_media_metadata(
     ])
     .arg(&input_path);
 
-    let output = cmd.output().map_err(|err| {
-        let code = if err.kind() == ErrorKind::NotFound {
-            MediaErrorCode::BinaryNotFound
-        } else {
-            MediaErrorCode::ProcessFailed
-        };
-        MediaError::with_details(code, "Falha ao executar ffprobe.", err.to_string())
-    })?;
+    let output = run_command_output_with_timeout(
+        &mut cmd,
+        Duration::from_millis(DEFAULT_MEDIA_SUBPROCESS_TIMEOUT_MS),
+        "ffprobe",
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -430,14 +539,11 @@ fn run_ffmpeg_thumb(
         ])
         .arg(output_path);
 
-    let output = cmd.output().map_err(|err| {
-        let code = if err.kind() == ErrorKind::NotFound {
-            MediaErrorCode::BinaryNotFound
-        } else {
-            MediaErrorCode::ProcessFailed
-        };
-        MediaError::with_details(code, "Falha ao executar ffmpeg.", err.to_string())
-    })?;
+    let output = run_command_output_with_timeout(
+        &mut cmd,
+        Duration::from_millis(DEFAULT_MEDIA_SUBPROCESS_TIMEOUT_MS),
+        "ffmpeg",
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -626,20 +732,29 @@ pub fn cleanup_unreferenced_thumbnails(
         deleted: 0,
         retained_in_use: 0,
         missing_on_disk: 0,
+        failed: 0,
+        errors: Vec::new(),
     };
 
     let canonical_root = std::fs::canonicalize(thumbs_root).ok();
 
     for rel_path in unique_paths {
-        let abs_path = resolve_thumb_abs_path(thumbs_root, rel_path)?;
         report.checked += 1;
 
+        let abs_path = match resolve_thumb_abs_path(thumbs_root, rel_path) {
+            Ok(path) => path,
+            Err(err) => {
+                report.failed += 1;
+                report.errors.push(format!("{rel_path}: {err}"));
+                continue;
+            }
+        };
+
         let ref_count: i64 = db.with_conn(|conn| {
-            Ok(conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT COUNT(*) FROM media_items WHERE thumb_rel_path = ?1",
-                params![rel_path],
-                |row| row.get(0),
-            )?)
+            )?;
+            Ok(stmt.query_row(params![rel_path], |row| row.get(0))?)
         })?;
 
         if ref_count > 0 {
@@ -654,34 +769,44 @@ pub fn cleanup_unreferenced_thumbnails(
                 continue;
             }
             Err(err) => {
-                return Err(MediaError::with_details(
-                    MediaErrorCode::IoError,
-                    format!(
-                        "Falha ao inspecionar miniatura candidata a limpeza '{}'.",
-                        abs_path.display()
-                    ),
-                    err.to_string(),
+                report.failed += 1;
+                report.errors.push(format!(
+                    "Falha ao inspecionar '{}': {err}",
+                    abs_path.display()
                 ));
+                continue;
             }
         };
 
         let ft = meta.file_type();
         if ft.is_symlink() || ft.is_dir() || is_reparse_point(&meta) || !ft.is_file() {
-            return Err(MediaError::with_details(
-                MediaErrorCode::SymlinkOrDirectoryNotAllowed,
-                "Miniatura candidata à limpeza não é um ficheiro regular.",
-                abs_path.display().to_string(),
+            report.failed += 1;
+            report.errors.push(format!(
+                "Miniatura candidata à limpeza não é um ficheiro regular: '{}'",
+                abs_path.display()
             ));
+            continue;
         }
 
         if let Some(ref root_canon) = canonical_root {
-            let file_canon = std::fs::canonicalize(&abs_path)?;
+            let file_canon = match std::fs::canonicalize(&abs_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    report.failed += 1;
+                    report.errors.push(format!(
+                        "Falha ao canonicalizar '{}': {err}",
+                        abs_path.display()
+                    ));
+                    continue;
+                }
+            };
             if !is_strict_subpath(root_canon, &file_canon) {
-                return Err(MediaError::with_details(
-                    MediaErrorCode::PathOutsideRoot,
-                    "Miniatura candidata à limpeza sai da pasta de cache.",
-                    file_canon.display().to_string(),
+                report.failed += 1;
+                report.errors.push(format!(
+                    "Miniatura candidata à limpeza sai da pasta de cache: '{}'",
+                    file_canon.display()
                 ));
+                continue;
             }
         }
 
@@ -689,10 +814,10 @@ pub fn cleanup_unreferenced_thumbnails(
             Ok(()) => report.deleted += 1,
             Err(err) if err.kind() == ErrorKind::NotFound => report.missing_on_disk += 1,
             Err(err) => {
-                return Err(MediaError::with_details(
-                    MediaErrorCode::IoError,
-                    format!("Falha ao apagar miniatura '{}'.", abs_path.display()),
-                    err.to_string(),
+                report.failed += 1;
+                report.errors.push(format!(
+                    "Falha ao apagar miniatura '{}': {err}",
+                    abs_path.display()
                 ));
             }
         }
@@ -711,6 +836,14 @@ fn plain_text_response(status: u16, body: &'static [u8]) -> ThumbProtocolRespons
 }
 
 pub fn serve_thumb_protocol(thumbs_root: &Path, uri_path: &str) -> ThumbProtocolResponse {
+    serve_thumb_protocol_cached(thumbs_root, None, uri_path)
+}
+
+pub fn serve_thumb_protocol_cached(
+    thumbs_root: &Path,
+    canonical_root: Option<&Path>,
+    uri_path: &str,
+) -> ThumbProtocolResponse {
     let rel_path = uri_path.strip_prefix('/').unwrap_or(uri_path);
     let Ok(abs_path) = resolve_thumb_abs_path(thumbs_root, rel_path) else {
         return plain_text_response(400, b"Bad Request");
@@ -729,13 +862,21 @@ pub fn serve_thumb_protocol(thumbs_root: &Path, uri_path: &str) -> ThumbProtocol
         return plain_text_response(400, b"Bad Request");
     }
 
-    let Ok(canonical_root) = std::fs::canonicalize(thumbs_root) else {
-        return plain_text_response(404, b"Not Found");
+    let resolved_root_owned;
+    let resolved_root = match canonical_root {
+        Some(canon) => canon,
+        None => {
+            let Ok(canon) = std::fs::canonicalize(thumbs_root) else {
+                return plain_text_response(404, b"Not Found");
+            };
+            resolved_root_owned = canon;
+            resolved_root_owned.as_path()
+        }
     };
     let Ok(canonical_file) = std::fs::canonicalize(&abs_path) else {
         return plain_text_response(404, b"Not Found");
     };
-    if !is_strict_subpath(&canonical_root, &canonical_file) {
+    if !is_strict_subpath(resolved_root, &canonical_file) {
         return plain_text_response(400, b"Bad Request");
     }
 
@@ -755,6 +896,14 @@ pub fn handle_thumb_protocol_request(
     thumbs_root: &Path,
     request: tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
+    handle_thumb_protocol_request_cached(thumbs_root, None, request)
+}
+
+pub fn handle_thumb_protocol_request_cached(
+    thumbs_root: &Path,
+    canonical_root: Option<&Path>,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
     let resp = if *request.method() != tauri::http::Method::GET {
         plain_text_response(405, b"Method Not Allowed")
     } else {
@@ -763,7 +912,7 @@ pub fn handle_thumb_protocol_request(
         } else {
             request.uri().path().to_owned()
         };
-        serve_thumb_protocol(thumbs_root, &uri_path)
+        serve_thumb_protocol_cached(thumbs_root, canonical_root, &uri_path)
     };
 
     let mut builder = tauri::http::Response::builder()
@@ -983,9 +1132,45 @@ mod tests {
         assert!(!abs.exists());
 
         // Chamada seguinte reporta missing_on_disk.
-        let rep3 = cleanup_unreferenced_thumbnails(&db, &thumbs_root, &[rel]).unwrap();
+        let rep3 = cleanup_unreferenced_thumbnails(&db, &thumbs_root, std::slice::from_ref(&rel))
+            .unwrap();
         assert_eq!(rep3.missing_on_disk, 1);
         assert_eq!(rep3.deleted, 0);
+        assert_eq!(rep3.failed, 0);
+
+        // Um erro isolado (ex.: caminho inválido ou diretoria em vez de ficheiro) não interrompe a limpeza restante.
+        let rel_ok = build_thumb_rel_path("1122334455667788").unwrap();
+        let abs_ok = resolve_thumb_abs_path(&thumbs_root, &rel_ok).unwrap();
+        std::fs::create_dir_all(abs_ok.parent().unwrap()).unwrap();
+        std::fs::write(&abs_ok, b"RIFF\x00\x00\x00\x00WEBP").unwrap();
+
+        let rel_dir = build_thumb_rel_path("9988776655443322").unwrap();
+        let abs_dir = resolve_thumb_abs_path(&thumbs_root, &rel_dir).unwrap();
+        std::fs::create_dir_all(&abs_dir).unwrap();
+
+        let rep4 = cleanup_unreferenced_thumbnails(
+            &db,
+            &thumbs_root,
+            &["../invalido.webp".to_owned(), rel_dir, rel_ok],
+        )
+        .unwrap();
+        assert_eq!(rep4.deleted, 1);
+        assert_eq!(rep4.failed, 2);
+        assert_eq!(rep4.errors.len(), 2);
+        assert!(!abs_ok.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_command_output_with_timeout_kills_hanging_subprocess() {
+        let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        configure_background_command(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]);
+        let started = Instant::now();
+        let err = run_command_output_with_timeout(&mut cmd, Duration::from_millis(350), "test")
+            .unwrap_err();
+        assert_eq!(err.code, MediaErrorCode::ProcessFailed);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

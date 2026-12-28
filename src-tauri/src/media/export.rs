@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::Database;
 use crate::fs::volume::{VolumeResolver, list_library_roots};
 use crate::media::{
-    MediaError, MediaErrorCode, MediaResult, is_same_or_subpath, resolve_verified_media_path,
+    MediaError, MediaErrorCode, MediaResult, VerifiedRootCache, is_same_or_subpath,
+    resolve_verified_media_path, resolve_verified_media_path_with_cache,
     strip_extended_length_prefix,
 };
 
@@ -628,9 +629,11 @@ pub fn export_media_items(
     let mut items = Vec::with_capacity(media_ids.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut root_cache = VerifiedRootCache::new();
 
     for &media_id in media_ids {
-        let resolved = match resolve_verified_media_path(db, resolver, media_id) {
+        let resolved =
+            match resolve_verified_media_path_with_cache(db, resolver, media_id, &mut root_cache) {
             Ok(resolved) => resolved,
             Err(err) => {
                 failed += 1;

@@ -16,7 +16,7 @@ use crate::fs::{
     ScannedFile,
 };
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+pub(crate) const WINDOWS_REPARSE_POINT_ATTR: u32 = 0x0400;
 
 pub fn classify_media_type(path: &Path) -> Option<MediaType> {
     let ext = path.extension()?.to_str()?;
@@ -40,23 +40,23 @@ pub(crate) fn rel_path_key(rel_path: &str) -> String {
     }
 }
 
-#[cfg(any(windows, test))]
-fn has_reparse_point_attribute(file_attributes: u32) -> bool {
-    (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+pub(crate) const fn is_reparse_point_attr(file_attributes: u32) -> bool {
+    (file_attributes & WINDOWS_REPARSE_POINT_ATTR) != 0
+}
+
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    is_reparse_point_attr(meta.file_attributes())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if has_reparse_point_attribute(meta.file_attributes()) {
-            return true;
-        }
-    }
-    false
+    meta.file_type().is_symlink() || is_reparse_point(meta)
 }
 
 fn is_ignored_system_dir(name: &OsStr) -> bool {
@@ -148,6 +148,7 @@ pub(crate) fn scan_root_with_snapshots(
 
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut failed_dir_prefixes: Vec<String> = Vec::new();
+    let mut root_dir_had_entry_error = false;
 
     let mut scanned_files = 0usize;
     let mut fast_path_unchanged = 0usize;
@@ -194,6 +195,11 @@ pub(crate) fn scan_root_with_snapshots(
                         "Falha ao ler entrada em '{}': {err}",
                         current_dir.display()
                     ));
+                    if current_dir == root_path {
+                        root_dir_had_entry_error = true;
+                    } else if let Ok(rel_dir) = normalize_rel_path(root_path, &current_dir) {
+                        failed_dir_prefixes.push(format!("{}/", rel_path_key(&rel_dir)));
+                    }
                     continue;
                 }
             };
@@ -352,18 +358,12 @@ pub(crate) fn scan_root_with_snapshots(
         }
     }
 
-    let mut missing_candidates: Vec<ExistingMediaSnapshot> = existing_map
-        .into_iter()
-        .filter(|(key, snap)| {
-            snap.status == MediaStatus::Ok
-                && !seen_keys.contains(key)
-                && !failed_dir_prefixes
-                    .iter()
-                    .any(|prefix| key.starts_with(prefix))
-        })
-        .map(|(_, snap)| snap)
-        .collect();
-    missing_candidates.sort_by_key(|snap| snap.id);
+    let missing_candidates = filter_missing_candidates(
+        existing_map,
+        &seen_keys,
+        &failed_dir_prefixes,
+        root_dir_had_entry_error,
+    );
 
     Ok(RootScanResult {
         root_id: root.id,
@@ -376,6 +376,28 @@ pub(crate) fn scan_root_with_snapshots(
         file_errors,
         dir_errors,
     })
+}
+
+fn filter_missing_candidates(
+    existing_map: HashMap<String, ExistingMediaSnapshot>,
+    seen_keys: &HashSet<String>,
+    failed_dir_prefixes: &[String],
+    root_dir_had_entry_error: bool,
+) -> Vec<ExistingMediaSnapshot> {
+    let mut missing_candidates: Vec<ExistingMediaSnapshot> = existing_map
+        .into_iter()
+        .filter(|(key, snap)| {
+            snap.status == MediaStatus::Ok
+                && !seen_keys.contains(key)
+                && !(root_dir_had_entry_error && !key.contains('/'))
+                && !failed_dir_prefixes
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+        })
+        .map(|(_, snap)| snap)
+        .collect();
+    missing_candidates.sort_by_key(|snap| snap.id);
+    missing_candidates
 }
 
 pub fn scan_root_incremental(db: &Database, root: &LibraryRoot) -> FsResult<RootScanResult> {
@@ -437,10 +459,49 @@ mod tests {
 
     #[test]
     fn reparse_point_attribute_helper_detects_flag() {
-        assert!(has_reparse_point_attribute(0x0400));
-        assert!(has_reparse_point_attribute(0x0410));
-        assert!(!has_reparse_point_attribute(0x0010));
-        assert!(!has_reparse_point_attribute(0x0020));
+        assert!(is_reparse_point_attr(0x0400));
+        assert!(is_reparse_point_attr(0x0410));
+        assert!(!is_reparse_point_attr(0x0010));
+        assert!(!is_reparse_point_attr(0x0020));
+    }
+
+    #[test]
+    fn failed_dir_prefixes_and_root_entry_errors_protect_unread_items_from_missing() {
+        let make_snap = |id: i64, rel_path: &str| ExistingMediaSnapshot {
+            id,
+            root_id: 1,
+            rel_path: rel_path.to_owned(),
+            size_bytes: 10,
+            mtime_ns: 1,
+            blake3_partial: Some("aaaa".to_owned()),
+            blake3_full: None,
+            status: MediaStatus::Ok,
+        };
+
+        let mut map = HashMap::new();
+        for snap in [
+            make_snap(1, "blocked_sub/a.jpg"),
+            make_snap(2, "blocked_sub/nested/b.jpg"),
+            make_snap(3, "blocked_sub_sibling/c.jpg"),
+            make_snap(4, "root_file.jpg"),
+            make_snap(5, "other/seen.jpg"),
+        ] {
+            map.insert(rel_path_key(&snap.rel_path), snap);
+        }
+
+        let mut seen = HashSet::new();
+        seen.insert(rel_path_key("other/seen.jpg"));
+        let prefixes = vec![format!("{}/", rel_path_key("blocked_sub"))];
+
+        // Subpasta ilegível protege filhos/netos, mas não pastas irmãs com prefixo semelhante.
+        let missing = filter_missing_candidates(map.clone(), &seen, &prefixes, false);
+        let ids: Vec<i64> = missing.iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![3, 4]);
+
+        // Erro de entrada na pasta raiz protege ficheiros diretos da raiz, mas não subpastas saudáveis.
+        let missing_with_root_err = filter_missing_candidates(map, &seen, &prefixes, true);
+        let ids_root_err: Vec<i64> = missing_with_root_err.iter().map(|s| s.id).collect();
+        assert_eq!(ids_root_err, vec![3]);
     }
 
     #[test]
