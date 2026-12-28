@@ -12,6 +12,7 @@
   - Base: Rust `1.85+` (referência original), `libmpv` API `2.x` (`src-tauri/bin/libmpv-2.dll`), `ffmpeg.exe` e `ffprobe.exe` em `src-tauri/bin/`.
   - Build-dependencies: `tauri-build` `2`.
   - Dependências: `tauri` `2`, `tauri-plugin-opener` `2`, `serde` `1` (`derive`), `serde_json` `1`, `rusqlite` `0.44.0` (`bundled`), `usearch` `2.26.6`, `ort` `2.0.0-rc.15`, `blake3` `1.8.9`, `trash` `5.4.2`.
+  - Dependências Windows (`cfg(windows)`): `windows-sys` `0.59` (`Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_System_LibraryLoader`, `Win32_UI_HiDpi`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`).
   - Perfil `release`: `codegen-units = 1`, `lto = true`, `opt-level = 3`, `panic = "abort"`, `strip = true`.
 - **Worker IA (`worker/pyproject.toml` — `worker` `0.1.0`, `requires-python = ">=3.12"`):**
   - Gestor / build: `uv`, `uv_build>=0.14.0,<0.15.0`, script `worker = "worker:main"`.
@@ -36,14 +37,14 @@
 - `node_modules/`
 - `docs/` — `DESIGN.md`, `PLAN.md`, `PROJECT_STATE.md`, `SPEC.md`
 - `public/` — `tauri.svg`, `vite.svg`
-- `src/` — `App.css`, `App.tsx`, `main.tsx`, `vite-env.d.ts`, `assets/react.svg`
+- `src/` — `App.css`, `App.tsx`, `main.tsx`, `vite-env.d.ts`, `assets/react.svg`, `poc/PlayerPoc.tsx`
 - `src-tauri/`
   - `.gitignore`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `tauri.conf.json`
   - `bin/` — `ffmpeg.exe`, `ffprobe.exe`, `libmpv-2.dll`
   - `capabilities/` — `default.json`
   - `gen/schemas/` — `acl-manifests.json`, `capabilities.json`, `desktop-schema.json`, `windows-schema.json`
   - `icons/` (ícones da aplicação)
-  - `src/` — `lib.rs`, `main.rs`
+  - `src/` — `lib.rs`, `main.rs`, `player/mod.rs`, `player/poc.rs`
   - `target/`
 - `worker/`
   - `.python-version`, `pyproject.toml`, `uv.lock`
@@ -54,12 +55,16 @@
 
 ## 4. Contratos e ficheiros já implementados
 
-- Esqueleto inicial criado (Parte 0): frontend Vite + React + TypeScript + Tailwind + Vitest (`package.json`, `src/`), núcleo Tauri v2 (`src-tauri/`, crate `Galeria` / lib `galeria_lib`) com binários congelados em `src-tauri/bin/` (`libmpv-2.dll`, `ffmpeg.exe`, `ffprobe.exe`), e worker Python `uv` com índice `pytorch-cu128` (`worker/`).
-- Lockfiles presentes: `package-lock.json`, `src-tauri/Cargo.lock`, `worker/uv.lock`.
-- O conteúdo dos ficheiros de código e configuração fora dos manifests acima não foi inspecionado nesta atualização; contratos de domínio/IPC ainda por documentar à medida que forem implementados.
+- **Parte 0 (esqueleto inicial):** frontend Vite + React + TypeScript + Tailwind + Vitest (`package.json`, `src/`), núcleo Tauri v2 (`src-tauri/`, crate `Galeria` / lib `galeria_lib`) com binários congelados em `src-tauri/bin/` (`libmpv-2.dll`, `ffmpeg.exe`, `ffprobe.exe`), worker Python `uv` com índice `pytorch-cu128` (`worker/`), e lockfiles (`package-lock.json`, `src-tauri/Cargo.lock`, `worker/uv.lock`).
+- **Parte 0.5 (PoC `libmpv` sob WebView2 transparente):**
+  - `src-tauri/tauri.conf.json`: janela `main` (`1280x800`, `decorations: true`, `transparent: true`).
+  - `src-tauri/src/player/poc.rs` (exportado em `src-tauri/src/player/mod.rs`):
+    - Composição Win32 via janela backdrop top-level `GaleriaPocVideoHost` (`WS_POPUP | WS_DISABLED`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, sem parent/owner, `BLACK_BRUSH`, `DWMWA_TRANSITIONS_FORCEDISABLED`), sincronizada em coordenadas de ecrã (`ClientToScreen`) e ordem Z imediatamente atrás de `main` via `SetWindowPos` e subclassing (`WM_SIZE`, `WM_DPICHANGED`, `WM_WINDOWPOSCHANGED`, `WM_ACTIVATE`, `WM_SHOWWINDOW`, `WM_NCDESTROY`).
+    - Carregamento dinâmico de `libmpv-2.dll` (API 2.x, `vo=gpu-next`, `gpu-api=d3d11`, `hwdec=nvdec,nvdec-copy,no`, `background-color=#000000`, `keep-open=yes`, `prefetch-playlist=yes`, `demuxer-max-bytes=128MiB`), isolamento por `generation_id`, thread `poc-mpv-events`, controlo de visibilidade manual (`video_visible`) e encerramento seguro fora da thread de UI (`shutdown_then_destroy`).
+    - Contratos IPC (`camelCase`, `PocErrorCode` em `SCREAMING_SNAKE_CASE`): `PocErrorCode`, `PocError`, `PocPlayerState`, `PocPlayerManager`, comandos `poc_load_video`, `poc_toggle_pause`, `poc_seek`, `poc_toggle_mute`, `poc_set_fullscreen`, `poc_set_video_visible`, `poc_get_state` e evento `"poc://state"`.
+  - `src-tauri/src/lib.rs`: inicialização via `PocPlayerManager::attach`, encerramento em `CloseRequested` via `shutdown_then_destroy` e registo dos 7 comandos `poc_*` (e `greet`).
+  - Frontend PoC (`src/poc/PlayerPoc.tsx`, `src/App.tsx`, `src/App.css`): interface de controlo e telemetria sobre a WebView2 transparente (não inspecionados nesta sessão).
 
 ## 5. Próxima parte a executar
 
-- **Parte 0:** esqueleto inicial, lockfiles e binários (`libmpv-2.dll`, `ffmpeg.exe`, `ffprobe.exe`) já presentes no repositório (validação das 3 camadas não executada nesta atualização).
-- **Parte 0.5** (Opus 5.5): validar a prova de conceito Win32 do `libmpv` sob WebView2 transparente antes de iniciar a Parte 1.
-- **Parte 17 (pendente):** pasta `scripts/` ainda por criar (`bundle-portable.ps1`, `smoke-check.ps1`).
+- Parte 1
