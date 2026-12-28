@@ -143,17 +143,37 @@ fn extract_file_name(rel_path: &str) -> &str {
 }
 
 pub fn sync_media_fts(conn: &Connection, media_id: i64) -> DbResult<()> {
-    let item: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+    struct FtsMediaRow {
+        rel_path: String,
+        music_title: Option<String>,
+        music_artist: Option<String>,
+        ocr_text: Option<String>,
+    }
+
+    let item = conn
         .query_row(
             "SELECT rel_path, music_title, music_artist, ocr_text
              FROM media_items
              WHERE id = ?1",
             params![media_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok(FtsMediaRow {
+                    rel_path: row.get(0)?,
+                    music_title: row.get(1)?,
+                    music_artist: row.get(2)?,
+                    ocr_text: row.get(3)?,
+                })
+            },
         )
         .optional()?;
 
-    let Some((rel_path, music_title, music_artist, ocr_text)) = item else {
+    let Some(FtsMediaRow {
+        rel_path,
+        music_title,
+        music_artist,
+        ocr_text,
+    }) = item
+    else {
         return Err(DbError::new(
             DbErrorCode::NotFound,
             format!("Item de média não encontrado para sincronização FTS: id={media_id}."),

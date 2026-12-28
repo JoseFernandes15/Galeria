@@ -12,7 +12,7 @@
   - Base: Rust `1.85+` (referência original), `libmpv` API `2.x` (`src-tauri/bin/libmpv-2.dll`), `ffmpeg.exe` e `ffprobe.exe` em `src-tauri/bin/`.
   - Build-dependencies: `tauri-build` `2`.
   - Dependências: `tauri` `2`, `tauri-plugin-opener` `2`, `serde` `1` (`derive`), `serde_json` `1`, `rusqlite` `0.44.0` (`bundled`), `usearch` `2.26.6`, `ort` `2.0.0-rc.15`, `blake3` `1.8.9`, `trash` `5.4.2`.
-  - Dependências Windows (`cfg(windows)`): `windows-sys` `0.59` (`Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_System_LibraryLoader`, `Win32_UI_HiDpi`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`).
+  - Dependências Windows (`cfg(windows)`): `windows-sys` `0.59` (`Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_Storage_FileSystem`, `Win32_System_LibraryLoader`, `Win32_UI_HiDpi`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`).
   - Perfil `release`: `codegen-units = 1`, `lto = true`, `opt-level = 3`, `panic = "abort"`, `strip = true`.
 - **Worker IA (`worker/pyproject.toml` — `worker` `0.1.0`, `requires-python = ">=3.12"`):**
   - Gestor / build: `uv`, `uv_build>=0.14.0,<0.15.0`, script `worker = "worker:main"`.
@@ -44,7 +44,7 @@
   - `capabilities/` — `default.json`
   - `gen/schemas/` — `acl-manifests.json`, `capabilities.json`, `desktop-schema.json`, `windows-schema.json`
   - `icons/` (ícones da aplicação)
-  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `player/mod.rs`, `player/poc.rs`
+  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `fs/hasher.rs`, `fs/mod.rs`, `fs/reconcile.rs`, `fs/scanner.rs`, `fs/volume.rs`, `player/mod.rs`, `player/poc.rs`
   - `target/`
 - `worker/`
   - `.python-version`, `pyproject.toml`, `uv.lock`
@@ -71,7 +71,16 @@
   - `src-tauri/src/db/mod.rs`: gestor single-writer `Database` (`Mutex<Connection>`, `open`, `open_in_memory`, `path`, `with_conn`, `with_transaction`, `create_backup`) com pragmas obrigatórios (`foreign_keys = ON`, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`, `temp_store = MEMORY`) e `sync_media_fts`.
   - `src-tauri/src/lib.rs`: declara `pub mod db;` mantendo intactos os registos e ciclo de vida da PoC.
   - Validado com testes unitários inline em `src-tauri/src/db/*.rs` (`cargo test --manifest-path src-tauri/Cargo.toml --lib db::`).
+- **Parte 2 (Pastas raiz por Volume GUID, scanner incremental, BLAKE3, reconciliação e purga segura de `missing`):**
+  - `src-tauri/src/fs/mod.rs`: declara e re-exporta `volume`, `hasher`, `scanner`, `reconcile`, constantes (`PARTIAL_CHUNK_BYTES = 65_536`, `PARTIAL_FULL_THRESHOLD_BYTES = 131_072`, `MISSING_CIRCUIT_BREAKER_MAX_COUNT = 100`, `MISSING_CIRCUIT_BREAKER_PERCENT = 10`), erros tipados (`FsErrorCode` em `SCREAMING_SNAKE_CASE`, `FsError` em `camelCase`, `FsResult<T>`), `RootAvailability` (`#[serde(tag = "status", rename_all = "snake_case")]`) e structs de relatório/scan em `camelCase` (`ScannedFile`, `ScanErrorEntry`, `ExistingMediaSnapshot`, `RootScanResult`, `UnavailableRootReport`, `CircuitBreakerInfo`, `SyncReport`, `PurgeMissingReport`).
+  - `src-tauri/src/fs/volume.rs`: trait `VolumeResolver`, `WindowsVolumeResolver` (`GetVolumePathNameW` com remoção de `\\?\` para `< 260` caracteres + `GetVolumeNameForVolumeMountPointW`), `normalize_volume_guid` (`\\?\Volume{<uuid-minúsculas>}\`), `normalize_rel_path` (separador `/` sem barra inicial), `register_library_root` (recusa duplicados case-insensitive e raízes aninhadas/sobrepostas no mesmo volume), `list_library_roots` e `verify_root_availability`.
+  - `src-tauri/src/fs/hasher.rs`: `compute_blake3_partial` (leitura read-only; ficheiros `<= 128 KiB` calculam hash completo direto; `> 128 KiB` alimentam `[primeiros 64 KiB]`, `[últimos 64 KiB]` e `size_bytes.to_le_bytes()`) e `compute_blake3_full` (streaming com buffer fixo de 64 KiB, hex minúsculas de 64 caracteres).
+  - `src-tauri/src/fs/scanner.rs`: `classify_media_type` (extensões case-insensitive para `Image` e `Video`) e `scan_root_incremental` (travessia iterativa com pilha explícita; ignora symlinks, reparse points `0x0400`, `$RECYCLE.BIN` e `System Volume Information`; fast-path por `status == Ok` + `mtime_ns` + `size_bytes` sem abrir ficheiros; recolha resiliente de `file_errors` e `dir_errors`).
+  - `src-tauri/src/fs/reconcile.rs`: `reconcile_library` (protege raízes offline ou com Volume GUID divergente, reconcilia movidos/renomeados 1-para-1 por `(size_bytes, blake3_partial)` com desempate estrito 1-para-1 por `blake3_full` preservando `id`, tags, faces/pessoas e `ai_status`, disjuntor de segurança `> 100` ou `missing * 10 > total_active`, escrita transacional única + `sync_media_fts`) e `purge_missing_items` (exige `confirmed == true` e `expected_count == atual`, backup preventivo `VACUUM INTO` fora de transação e `DELETE` apenas em SQLite sem tocar no disco da galeria).
+  - `src-tauri/src/lib.rs`: declara `pub mod fs;` mantendo intactos `pub mod db;` e a PoC.
+  - `src-tauri/src/db/mod.rs`: `sync_media_fts` ajustada com `struct FtsMediaRow` privada para cumprir `clippy::type_complexity` (sem alteração funcional).
+  - Validado com `cargo check`, `cargo clippy -- -D warnings` e testes unitários inline em `src-tauri/src/fs/*.rs` (`cargo test --manifest-path src-tauri/Cargo.toml --lib fs::`).
 
 ## 5. Próxima parte a executar
 
-- Parte 2
+- Parte 3

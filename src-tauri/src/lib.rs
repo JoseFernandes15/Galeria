@@ -1,4 +1,5 @@
 pub mod db;
+pub mod fs;
 mod player;
 
 use player::poc::{self, PocPlayerManager};
