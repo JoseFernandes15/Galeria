@@ -1,5 +1,6 @@
 pub mod db;
 pub mod fs;
+pub mod media;
 mod player;
 
 use player::poc::{self, PocPlayerManager};
@@ -15,6 +16,12 @@ fn greet(name: &str) -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(media::DeleteGuard::new(false))
+        .register_uri_scheme_protocol(media::THUMB_SCHEME, |ctx, request| {
+            let app_data_dir = ctx.app_handle().path().app_data_dir().ok();
+            let thumbs_root = media::thumbs::resolve_default_thumbs_dir(app_data_dir);
+            media::thumbs::handle_thumb_protocol_request(&thumbs_root, request)
+        })
         .setup(|app| {
             let manager = PocPlayerManager::new(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {

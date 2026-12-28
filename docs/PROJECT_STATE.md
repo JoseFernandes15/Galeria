@@ -12,7 +12,7 @@
   - Base: Rust `1.85+` (referência original), `libmpv` API `2.x` (`src-tauri/bin/libmpv-2.dll`), `ffmpeg.exe` e `ffprobe.exe` em `src-tauri/bin/`.
   - Build-dependencies: `tauri-build` `2`.
   - Dependências: `tauri` `2`, `tauri-plugin-opener` `2`, `serde` `1` (`derive`), `serde_json` `1`, `rusqlite` `0.44.0` (`bundled`), `usearch` `2.26.6`, `ort` `2.0.0-rc.15`, `blake3` `1.8.9`, `trash` `5.4.2`.
-  - Dependências Windows (`cfg(windows)`): `windows-sys` `0.59` (`Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_Storage_FileSystem`, `Win32_System_LibraryLoader`, `Win32_UI_HiDpi`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`).
+  - Dependências Windows (`cfg(windows)`): `windows-sys` `0.59` (`Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_Storage_FileSystem`, `Win32_System_Com`, `Win32_System_LibraryLoader`, `Win32_System_Threading`, `Win32_UI_HiDpi`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`).
   - Perfil `release`: `codegen-units = 1`, `lto = true`, `opt-level = 3`, `panic = "abort"`, `strip = true`.
 - **Worker IA (`worker/pyproject.toml` — `worker` `0.1.0`, `requires-python = ">=3.12"`):**
   - Gestor / build: `uv`, `uv_build>=0.14.0,<0.15.0`, script `worker = "worker:main"`.
@@ -44,7 +44,7 @@
   - `capabilities/` — `default.json`
   - `gen/schemas/` — `acl-manifests.json`, `capabilities.json`, `desktop-schema.json`, `windows-schema.json`
   - `icons/` (ícones da aplicação)
-  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `fs/hasher.rs`, `fs/mod.rs`, `fs/reconcile.rs`, `fs/scanner.rs`, `fs/volume.rs`, `player/mod.rs`, `player/poc.rs`
+  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `fs/hasher.rs`, `fs/mod.rs`, `fs/reconcile.rs`, `fs/scanner.rs`, `fs/volume.rs`, `media/delete.rs`, `media/export.rs`, `media/mod.rs`, `media/thumbs.rs`, `player/mod.rs`, `player/poc.rs`
   - `target/`
 - `worker/`
   - `.python-version`, `pyproject.toml`, `uv.lock`
@@ -80,7 +80,15 @@
   - `src-tauri/src/lib.rs`: declara `pub mod fs;` mantendo intactos `pub mod db;` e a PoC.
   - `src-tauri/src/db/mod.rs`: `sync_media_fts` ajustada com `struct FtsMediaRow` privada para cumprir `clippy::type_complexity` (sem alteração funcional).
   - Validado com `cargo check`, `cargo clippy -- -D warnings` e testes unitários inline em `src-tauri/src/fs/*.rs` (`cargo test --manifest-path src-tauri/Cargo.toml --lib fs::`).
+- **Parte 3 (Metadados, cache de miniaturas WebP, protocolo Tauri, exportação e eliminação segura):**
+  - `src-tauri/Cargo.toml`: adicionadas features `Win32_System_Com` e `Win32_System_Threading` em `windows-sys` `0.59`.
+  - `src-tauri/src/media/mod.rs`: declara e re-exporta `thumbs`, `export`, `delete`, constantes (`THUMB_MAX_DIMENSION = 480`, `THUMB_WEBP_QUALITY = 78`, `THUMB_SCHEME = "galeria-thumb"`, `WINDOWS_MAX_PATH_NO_PREFIX = 260`, `LONG_VIDEO_THRESHOLD_MS = 900_000`), erros tipados (`MediaErrorCode` em `SCREAMING_SNAKE_CASE`, `MediaError` em `camelCase` com `From<DbError>`, `From<FsError>` e `From<std::io::Error>`, `MediaResult<T>`), `BundledBinaries`, `ResolvedMediaFile`, `strip_extended_length_prefix` (remove `\\?\` e converte `\\?\UNC\` em `\\` apenas para `< 260` caracteres), `resolve_bundled_binaries` e `resolve_verified_media_path` (valida Volume GUID via `verify_root_availability`, rejeita traversal `..`, symlinks, pastas e reparse points `0x0400`, e exige canonicalização estrita dentro da `library_root`).
+  - `src-tauri/src/media/thumbs.rs`: `MediaMetadata`, `GeneratedThumb`, `ThumbCleanupReport`, `ThumbProtocolResponse`, `build_thumb_rel_path` (`thumbs/<h0..2>/<h2..4>/<blake3_partial>.webp`), `resolve_thumb_abs_path`, `probe_media_metadata` (`ffprobe.exe` com `CREATE_NO_WINDOW`, rotação 90°/270° em `side_data_list` ou `tags.rotate`, vídeos `>= 15 min` suportados), `generate_or_get_thumbnail` (`ffmpeg.exe` com `CREATE_NO_WINDOW`, `libwebp`, qualidade `78`, lado maior `<= 480 px`, seek `min(10%, 5s)` com fallback a `0s`, escrita temporária + rename atómico e reutilização de cache), `extract_and_cache_media_assets`, `cleanup_unreferenced_thumbnails` (apaga `.webp` em `thumbs_root` apenas com `0` referências em `media_items`), `serve_thumb_protocol`, `handle_thumb_protocol_request` (`GET`, `image/webp`, `Cache-Control: public, max-age=31536000, immutable`, `400`/`404`/`405`) e `resolve_default_thumbs_dir`.
+  - `src-tauri/src/media/export.rs`: `ExportMode` (`snake_case`: `shortcut`, `copy`), `ExportItemOutcome`, `ExportReport`, `validate_export_destination` (bloqueia qualquer destino igual ou dentro de `library_roots`), `allocate_unique_destination_path` (`<stem> (N).<ext>` sem sobrescrita), `create_windows_shortcut` (COM `CLSID_ShellLink` / `IShellLinkW` / `IPersistFile` com gestão RAII e remoção de `\\?\` `< 260`; `IShellLinkW::SetPath` no Windows devolve `SHORTCUT_CREATION_FAILED` em alvos `>= 260` caracteres), `reveal_in_explorer` (`SHOpenFolderAndSelectItems` com `ILCreateFromPathW`/`ILFree` via `shell32` e fallback `explorer.exe /select,"..."`) e `export_media_items` (cópia exclusiva `create_new(true)` ou `.lnk`, erros isolados por item).
+  - `src-tauri/src/media/delete.rs`: `DeleteGuard` (`Arc<AtomicBool>`), `TrashBackend`, `SystemTrashBackend` (exclusivamente `trash::delete`, sem `remove_file`/`remove_dir_all` nem fallback permanente), `DeletePreviewItem`, `DeletePreview`, `DeleteItemFailure`, `DeleteReport`, `preview_delete_media` (deteção de grupos de duplicados exatos por `blake3_full` ou `(size_bytes, blake3_partial)` quando `<= 131_072` e `blake3_full IS NULL`) e `delete_media_items` (ordem estrita: `DeleteGuard`, seleção não vazia/sem duplicados/`confirmed_count`, `resolve_verified_media_path`, `trash_backend`, `DELETE` transacional apenas para confirmados deixando `ON DELETE CASCADE` e trigger FTS5 atuarem, e `cleanup_unreferenced_thumbnails`).
+  - `src-tauri/src/lib.rs`: declara `pub mod media;`, regista `media::DeleteGuard::new(false)` em `.manage(...)` e o protocolo URI `media::THUMB_SCHEME` (`galeria-thumb`) delegando para `media::thumbs::handle_thumb_protocol_request`, mantendo intactos `db`, `fs` e a PoC.
+  - Validado com `cargo check`, `cargo clippy -- -D warnings`, suite completa (`cargo test --manifest-path src-tauri/Cargo.toml` — 54 testes a passar) e verificações reais de integração (`ffmpeg.exe`/`ffprobe.exe` 9.1 com vídeo vertical 90°, `< 1s`, PNG alfa, HEVC 10-bit e `>= 15 min`, protocolo `galeria-thumb`, atalhos `.lnk`, NTFS Junction/symlink, Explorador e Reciclagem).
 
 ## 5. Próxima parte a executar
 
-- Parte 3
+- Parte 4
