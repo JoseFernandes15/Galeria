@@ -11,7 +11,7 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
-from .siglip_vision import CUDA_PROVIDER_OPTIONS, build_cuda_provider_list
+from .siglip_vision import CUDA_PROVIDER_OPTIONS
 
 OCR_V6_SHORT_SIDE_PX: int = 736
 OCR_WHITE_PADDING_PX: int = 0
@@ -377,6 +377,92 @@ def _parse_rapidocr_output(
     return tuple(detections)
 
 
+_RAPIDOCR_SUBMODEL_ATTRS: tuple[str, ...] = (
+    "text_det",
+    "text_cls",
+    "text_rec",
+    "text_detector",
+    "text_classifier",
+    "text_recognizer",
+)
+
+
+def _eager_load_rapidocr_models(engine: Any, *, use_cls: bool) -> None:
+    # RapidOCR 3.x carrega det/cls/rec de forma preguiçosa; força carregamento para validar CUDA no arranque.
+    for attr, loader_name, enabled in (
+        ("text_det", "_load_det_model", True),
+        ("text_cls", "_load_cls_model", use_cls),
+        ("text_rec", "_load_rec_model", True),
+    ):
+        if not enabled or getattr(engine, attr, None) is not None:
+            continue
+        loader = getattr(engine, loader_name, None)
+        if callable(loader):
+            loader()
+
+
+def _iter_rapidocr_onnx_sessions(engine: Any) -> list[tuple[str, Any]]:
+    sessions: list[tuple[str, Any]] = []
+    seen_ids: set[int] = set()
+    for attr in _RAPIDOCR_SUBMODEL_ATTRS:
+        sub = getattr(engine, attr, None)
+        if sub is None:
+            continue
+        for inner_attr in ("session", "infer"):
+            inner = getattr(sub, inner_attr, None)
+            if inner is None:
+                continue
+            nested = getattr(inner, "session", None)
+            for candidate in (nested, inner):
+                if candidate is not None and callable(getattr(candidate, "get_providers", None)):
+                    cid = id(candidate)
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        sessions.append((attr, candidate))
+                    break
+    return sessions
+
+
+def _close_rapidocr_engine(engine: Any) -> None:
+    if engine is None:
+        return
+    for attr in _RAPIDOCR_SUBMODEL_ATTRS:
+        sub = getattr(engine, attr, None)
+        if sub is None:
+            continue
+        for inner_attr in ("session", "infer"):
+            inner = getattr(sub, inner_attr, None)
+            if inner is None:
+                continue
+            nested = getattr(inner, "session", None)
+            nested_close = getattr(nested, "close", None)
+            if callable(nested_close):
+                try:
+                    nested_close()
+                except Exception:
+                    pass
+            close_fn = getattr(inner, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            if hasattr(inner, "session"):
+                try:
+                    setattr(inner, "session", None)
+                except Exception:
+                    pass
+            try:
+                setattr(sub, inner_attr, None)
+            except Exception:
+                pass
+        try:
+            setattr(engine, attr, None)
+        except Exception:
+            pass
+    gc.collect()
+
+
 class RapidOcrV6Engine:
     def __init__(self, config: OcrV6Config) -> None:
         if (
@@ -407,10 +493,6 @@ class RapidOcrV6Engine:
 
         self._config = config
         self._closed = False
-        self._providers = build_cuda_provider_list(
-            use_cuda=config.use_cuda,
-            allow_cpu_fallback=config.allow_cpu_fallback,
-        )
 
         if config.use_cuda:
             try:
@@ -440,12 +522,13 @@ class RapidOcrV6Engine:
                 detail=str(exc),
             ) from exc
 
-        # Preset PP-OCRv6: lado menor a 736 px, sem margem branca de 50 px e arena kSameAsRequested.
+        # Preset PP-OCRv6: lado menor a 736 px (sem segundo redimensionamento interno), sem margem branca de 50 px e arena kSameAsRequested.
         params: dict[str, object] = {
             "Global.use_det": True,
             "Global.use_cls": config.cls_model_path is not None,
             "Global.use_rec": True,
             "Global.text_score": 0.0,
+            "Global.use_preprocess_img": False,
             "Global.use_vertical_padding": bool(config.white_padding_px > 0),
             "Global.min_height": 0,
             "Global.width_height_ratio": -1,
@@ -472,6 +555,42 @@ class RapidOcrV6Engine:
                 detail=str(exc),
             ) from exc
 
+        if config.use_cuda and not config.allow_cpu_fallback:
+            try:
+                _eager_load_rapidocr_models(
+                    engine,
+                    use_cls=config.cls_model_path is not None,
+                )
+                sessions = _iter_rapidocr_onnx_sessions(engine)
+            except Exception as exc:
+                _close_rapidocr_engine(engine)
+                raise OcrError(
+                    code=OcrErrorCode.INFERENCE_FAILED,
+                    message="Falha ao carregar sessões ONNX internas do RapidOCR PP-OCRv6.",
+                    detail=str(exc),
+                ) from exc
+
+            if not sessions:
+                _close_rapidocr_engine(engine)
+                raise OcrError(
+                    code=OcrErrorCode.BACKEND_UNAVAILABLE,
+                    message=(
+                        "Não foi possível validar CUDAExecutionProvider nas sessões ONNX internas do RapidOCR."
+                    ),
+                )
+
+            for component_name, sess in sessions:
+                active_providers = list(sess.get_providers())
+                if "CUDAExecutionProvider" not in active_providers:
+                    _close_rapidocr_engine(engine)
+                    raise OcrError(
+                        code=OcrErrorCode.BACKEND_UNAVAILABLE,
+                        message=(
+                            "Sessão ONNX do RapidOCR fez fallback silencioso para CPU sem CUDAExecutionProvider."
+                        ),
+                        detail=f"component={component_name}, active_providers={active_providers}",
+                    )
+
         if hasattr(engine, "padding"):
             try:
                 setattr(engine, "padding", int(config.white_padding_px))
@@ -484,10 +603,6 @@ class RapidOcrV6Engine:
     @property
     def config(self) -> OcrV6Config:
         return self._config
-
-    @property
-    def providers(self) -> tuple[tuple[str, dict[str, str]] | str, ...]:
-        return tuple(self._providers)
 
     @property
     def rapidocr_params(self) -> dict[str, object]:
@@ -541,41 +656,4 @@ class RapidOcrV6Engine:
         self._closed = True
         engine = self._engine
         self._engine = None
-
-        if engine is not None:
-            for attr in (
-                "text_det",
-                "text_cls",
-                "text_rec",
-                "text_detector",
-                "text_classifier",
-                "text_recognizer",
-            ):
-                sub = getattr(engine, attr, None)
-                if sub is None:
-                    continue
-                for inner_attr in ("session", "infer"):
-                    inner = getattr(sub, inner_attr, None)
-                    if inner is None:
-                        continue
-                    close_fn = getattr(inner, "close", None)
-                    if callable(close_fn):
-                        try:
-                            close_fn()
-                        except Exception:
-                            pass
-                    if hasattr(inner, "session"):
-                        try:
-                            setattr(inner, "session", None)
-                        except Exception:
-                            pass
-                    try:
-                        setattr(sub, inner_attr, None)
-                    except Exception:
-                        pass
-                try:
-                    setattr(engine, attr, None)
-                except Exception:
-                    pass
-
-        gc.collect()
+        _close_rapidocr_engine(engine)

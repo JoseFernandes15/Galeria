@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import gc
 import math
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 
 import numpy as np
 from PIL import Image
@@ -409,7 +408,6 @@ class SiglipVisionEncoder:
 
         self._config = config
         self._closed = False
-        self._backend: Literal["onnx", "torch"] = "onnx"
         self._onnx_session: Any = None
         self._onnx_input_name: str = "pixel_values"
         self._onnx_output_name: str = ""
@@ -417,30 +415,19 @@ class SiglipVisionEncoder:
             np.float16 if config.fp16 else np.float32
         )
         self._providers: list[tuple[str, dict[str, str]] | str] = []
-        self._torch_model: Any = None
-        self._torch_dtype: Any = None
-        self._device: str = "cuda" if config.use_cuda else "cpu"
 
-        if model_path.is_file() and model_path.suffix.lower() == ".onnx":
-            self._load_onnx(model_path)
-        elif model_path.is_dir():
-            self._load_torch(model_path)
-        else:
+        if not (model_path.is_file() and model_path.suffix.lower() == ".onnx"):
             raise VisionError(
                 code=VisionErrorCode.INVALID_INPUT,
-                message=(
-                    f"Caminho de modelo SigLIP 2 deve ser ficheiro .onnx ou diretório local: {model_path}"
-                ),
+                message=f"Caminho de modelo SigLIP 2 deve ser um ficheiro .onnx local: {model_path}",
                 detail=str(model_path),
             )
+
+        self._load_onnx(model_path)
 
     @property
     def config(self) -> SiglipVisionConfig:
         return self._config
-
-    @property
-    def backend(self) -> Literal["onnx", "torch"]:
-        return self._backend
 
     @property
     def providers(self) -> tuple[tuple[str, dict[str, str]] | str, ...]:
@@ -482,15 +469,41 @@ class SiglipVisionEncoder:
                 detail=str(exc),
             ) from exc
 
+        if self._config.use_cuda and not self._config.allow_cpu_fallback:
+            active_providers = list(session.get_providers())
+            if "CUDAExecutionProvider" not in active_providers:
+                close_fn = getattr(session, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                del session
+                gc.collect()
+                raise VisionError(
+                    code=VisionErrorCode.BACKEND_UNAVAILABLE,
+                    message=(
+                        "Sessão ONNX do SigLIP 2 fez fallback silencioso para CPU sem CUDAExecutionProvider."
+                    ),
+                    detail=f"active_providers={active_providers}",
+                )
+
         inputs = session.get_inputs()
         outputs = session.get_outputs()
         if not inputs or not outputs:
+            close_fn = getattr(session, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            del session
+            gc.collect()
             raise VisionError(
                 code=VisionErrorCode.INFERENCE_FAILED,
                 message=f"Sessão ONNX do SigLIP 2 sem entradas ou saídas declaradas: {model_path}",
             )
 
-        self._backend = "onnx"
         self._providers = providers
         self._onnx_session = session
         self._onnx_input_name = str(inputs[0].name)
@@ -499,56 +512,6 @@ class SiglipVisionEncoder:
             default_fp16=self._config.fp16,
         )
         self._onnx_output_name = _select_onnx_output_name(outputs)
-
-    def _load_torch(self, model_dir: Path) -> None:
-        try:
-            import torch
-            from transformers import AutoModel
-        except ImportError as exc:
-            raise VisionError(
-                code=VisionErrorCode.BACKEND_UNAVAILABLE,
-                message=(
-                    "Backend PyTorch/transformers indisponível para carregar checkpoint SigLIP 2 local."
-                ),
-                detail=str(exc),
-            ) from exc
-
-        if self._config.use_cuda and not torch.cuda.is_available():
-            if not self._config.allow_cpu_fallback:
-                raise VisionError(
-                    code=VisionErrorCode.BACKEND_UNAVAILABLE,
-                    message="CUDA indisponível no PyTorch para SigLIP 2 fp16.",
-                )
-            device = "cpu"
-        else:
-            device = "cuda" if self._config.use_cuda else "cpu"
-
-        torch_dtype = torch.float16 if (self._config.fp16 and device == "cuda") else torch.float32
-        try:
-            try:
-                model = AutoModel.from_pretrained(
-                    str(model_dir),
-                    dtype=torch_dtype,
-                    local_files_only=True,
-                )
-            except TypeError:
-                model = AutoModel.from_pretrained(
-                    str(model_dir),
-                    torch_dtype=torch_dtype,
-                    local_files_only=True,
-                )
-            model = model.eval().to(device)
-        except Exception as exc:
-            raise VisionError(
-                code=VisionErrorCode.INFERENCE_FAILED,
-                message=f"Falha ao carregar checkpoint PyTorch SigLIP 2 local: {model_dir}",
-                detail=str(exc),
-            ) from exc
-
-        self._backend = "torch"
-        self._device = device
-        self._torch_dtype = torch_dtype
-        self._torch_model = model
 
     def __enter__(self) -> SiglipVisionEncoder:
         if self._closed:
@@ -577,10 +540,7 @@ class SiglipVisionEncoder:
 
         for start in range(0, total, batch_size):
             sub_frames = frames_rgb[start : start + batch_size]
-            if self._backend == "onnx":
-                raw_out = self._run_onnx_subbatch(sub_frames)
-            else:
-                raw_out = self._run_torch_subbatch(sub_frames)
+            raw_out = self._run_onnx_subbatch(sub_frames)
 
             if raw_out.ndim == 3 and raw_out.shape[1] == 1:
                 raw_out = raw_out[:, 0, :]
@@ -624,55 +584,17 @@ class SiglipVisionEncoder:
             )
         return np.asarray(outputs[0])
 
-    def _run_torch_subbatch(self, sub_frames: Sequence[np.ndarray]) -> np.ndarray:
-        import torch
-
-        input_dtype = np.float16 if (self._config.fp16 and self._device == "cuda") else np.float32
-        pixel_values = preprocess_siglip_frames(
-            sub_frames,
-            image_size=SIGLIP_IMAGE_SIZE,
-            dtype=input_dtype,
-        )
-        try:
-            with torch.inference_mode():
-                tensor = torch.from_numpy(pixel_values).to(
-                    device=self._device,
-                    dtype=self._torch_dtype,
-                )
-                if hasattr(self._torch_model, "get_image_features"):
-                    out = self._torch_model.get_image_features(pixel_values=tensor)
-                else:
-                    out = self._torch_model(pixel_values=tensor)
-                if hasattr(out, "pooler_output") and out.pooler_output is not None:
-                    out = out.pooler_output
-                elif hasattr(out, "image_embeds") and out.image_embeds is not None:
-                    out = out.image_embeds
-                result = out.detach().to(dtype=torch.float32, device="cpu").numpy()
-                del tensor, out
-                return np.asarray(result)
-        except VisionError:
-            raise
-        except Exception as exc:
-            raise VisionError(
-                code=VisionErrorCode.INFERENCE_FAILED,
-                message="Erro durante inferência PyTorch do SigLIP 2.",
-                detail=str(exc),
-            ) from exc
-
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        was_torch_cuda = self._torch_model is not None and self._device == "cuda"
+        session = self._onnx_session
         self._onnx_session = None
-        self._torch_model = None
+        close_fn = getattr(session, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+        del session
         gc.collect()
-        if was_torch_cuda:
-            torch_mod = sys.modules.get("torch")
-            cuda = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-            if cuda is not None:
-                try:
-                    if cuda.is_available():
-                        cuda.empty_cache()
-                except Exception:
-                    pass

@@ -1,0 +1,10 @@
+{
+  "version": "1.0.0-galeria-filtered",
+  "organization": "Vercel Engineering",
+  "date": "January 2026",
+  "abstract": "Filtered React performance optimization guide from Vercel Engineering (47 rules across 7 categories), keeping only rules applicable to a Vite + React 19 Tauri desktop SPA (Next.js, SSR/RSC, SWR, and localStorage/cookie rules removed).",
+  "references": [
+    "https://react.dev",
+    "https://vite.dev/guide/features.html"
+  ]
+}

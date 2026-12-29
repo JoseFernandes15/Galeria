@@ -12,6 +12,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 pub use models::*;
 
+pub const SQLITE_IN_CHUNK_SIZE: usize = 500;
+
 pub struct Database {
     conn: Mutex<Connection>,
     db_path: Option<PathBuf>,

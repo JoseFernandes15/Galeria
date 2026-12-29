@@ -21,7 +21,6 @@ pub const SIGLIP_TEXT_MAX_TOKENS: usize = 64;
 pub const SIGLIP_PARITY_MIN_COSINE: f32 = 0.98;
 pub const DEFAULT_SEARCH_LIMIT: usize = 200;
 pub const MAX_SEARCH_LIMIT: usize = 1000;
-pub const DEFAULT_VECTOR_CANDIDATES: usize = 400;
 pub const VECTOR_TMP_SUFFIX: &str = ".tmp";
 pub const ORT_DEFAULT_INTRA_THREADS: usize = 4;
 

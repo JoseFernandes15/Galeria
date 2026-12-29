@@ -614,38 +614,71 @@ class MicroBatchPipeline:
                 try:
                     _emit("siglip_vision", 0, vision_eligible[0].item.media_id)
                     slices: list[tuple[_WorkingItem, int, int]] = []
+                    completed_vision = 0
                     for work in vision_eligible:
                         start = len(all_rgb)
-                        for decoded in work.frames_in_ram:
-                            all_rgb.append(decoded.rgb)
-                        slices.append((work, start, len(all_rgb)))
+                        try:
+                            for decoded in work.frames_in_ram:
+                                rgb = decoded.rgb
+                                if (
+                                    not isinstance(rgb, np.ndarray)
+                                    or rgb.ndim != 3
+                                    or rgb.shape[2] != 3
+                                    or rgb.shape[0] <= 0
+                                    or rgb.shape[1] <= 0
+                                    or rgb.dtype != np.uint8
+                                ):
+                                    raise VisionError(
+                                        code=VisionErrorCode.INVALID_INPUT,
+                                        message="Fotograma RGB inválido na preparação da fase SigLIP 2.",
+                                    )
+                                all_rgb.append(rgb)
+                            slices.append((work, start, len(all_rgb)))
+                        except Exception as exc:
+                            del all_rgb[start:]
+                            work.status = "error"
+                            work.ai_status = "error"
+                            work.error_reason = str(exc)
+                            work.frames_in_ram.clear()
+                            work.embeddings = ()
+                            completed_vision += 1
+                            _emit("siglip_vision", completed_vision, work.item.media_id)
 
-                    raw_embeddings = vision_encoder.encode_frames(all_rgb)
-                    normed_embeddings = l2_normalize_embeddings(raw_embeddings)
-                    if normed_embeddings.shape[0] != len(all_rgb):
-                        raise VisionError(
-                            code=VisionErrorCode.INVALID_EMBEDDING,
-                            message=(
-                                f"Embeddings SigLIP 2 ({normed_embeddings.shape[0]}) não correspondem "
-                                f"aos fotogramas ({len(all_rgb)})."
-                            ),
-                        )
+                    if slices:
+                        raw_embeddings = vision_encoder.encode_frames(all_rgb)
+                        normed_embeddings = l2_normalize_embeddings(raw_embeddings)
+                        if normed_embeddings.shape[0] != len(all_rgb):
+                            raise VisionError(
+                                code=VisionErrorCode.INVALID_EMBEDDING,
+                                message=(
+                                    f"Embeddings SigLIP 2 ({normed_embeddings.shape[0]}) não correspondem "
+                                    f"aos fotogramas ({len(all_rgb)})."
+                                ),
+                            )
 
-                    for completed_vision, (work, start, end) in enumerate(slices, start=1):
-                        item_frames = work.frames_in_ram
-                        timestamps = [f.timestamp_ms for f in item_frames]
-                        dedup = deduplicate_siglip_embeddings(
-                            timestamps,
-                            normed_embeddings[start:end],
-                            is_single_image=(work.item.media_type == "image"),
-                            max_cosine_similarity=self._options.max_cosine_similarity,
-                            max_vectors_per_video=self._options.max_vectors_per_video,
-                        )
-                        work.embeddings = dedup.retained
-                        # Mantém em RAM apenas os fotogramas retidos para a fase de OCR.
-                        work.frames_in_ram = [item_frames[i] for i in dedup.retained_indices]
-                        work.ai_status = "vision_done"
-                        _emit("siglip_vision", completed_vision, work.item.media_id)
+                        for work, start, end in slices:
+                            try:
+                                item_frames = work.frames_in_ram
+                                timestamps = [f.timestamp_ms for f in item_frames]
+                                dedup = deduplicate_siglip_embeddings(
+                                    timestamps,
+                                    normed_embeddings[start:end],
+                                    is_single_image=(work.item.media_type == "image"),
+                                    max_cosine_similarity=self._options.max_cosine_similarity,
+                                    max_vectors_per_video=self._options.max_vectors_per_video,
+                                )
+                                work.embeddings = dedup.retained
+                                # Mantém em RAM apenas os fotogramas retidos para a fase de OCR.
+                                work.frames_in_ram = [item_frames[i] for i in dedup.retained_indices]
+                                work.ai_status = "vision_done"
+                            except Exception as exc:
+                                work.status = "error"
+                                work.ai_status = "error"
+                                work.error_reason = str(exc)
+                                work.frames_in_ram.clear()
+                                work.embeddings = ()
+                            completed_vision += 1
+                            _emit("siglip_vision", completed_vision, work.item.media_id)
                 except PipelineError:
                     raise
                 except Exception as exc:
@@ -688,20 +721,26 @@ class MicroBatchPipeline:
                 try:
                     _emit("ocr", 0, ocr_eligible[0].item.media_id)
                     for completed_ocr, work in enumerate(ocr_eligible, start=1):
-                        frame_results: list[FrameOcrResult] = []
-                        for decoded in work.frames_in_ram:
-                            raw_dets = ocr_engine.detect_frame(decoded.rgb)
-                            filtered = filter_ocr_detections(
-                                raw_dets,
-                                frame_ms=decoded.timestamp_ms,
-                                scale_y=1.0,
-                                min_confidence=self._options.min_ocr_confidence,
-                                min_box_height_px=self._options.min_ocr_box_height_px,
-                                min_alnum_chars=self._options.min_ocr_alnum_chars,
-                            )
-                            frame_results.append(filtered)
-                        work.ocr_text = aggregate_ocr_text(frame_results)
-                        work.ai_status = "ocr_done"
+                        try:
+                            frame_results: list[FrameOcrResult] = []
+                            for decoded in work.frames_in_ram:
+                                raw_dets = ocr_engine.detect_frame(decoded.rgb)
+                                filtered = filter_ocr_detections(
+                                    raw_dets,
+                                    frame_ms=decoded.timestamp_ms,
+                                    scale_y=1.0,
+                                    min_confidence=self._options.min_ocr_confidence,
+                                    min_box_height_px=self._options.min_ocr_box_height_px,
+                                    min_alnum_chars=self._options.min_ocr_alnum_chars,
+                                )
+                                frame_results.append(filtered)
+                            work.ocr_text = aggregate_ocr_text(frame_results)
+                            work.ai_status = "ocr_done"
+                        except Exception as exc:
+                            work.status = "error"
+                            work.ai_status = "error"
+                            work.error_reason = str(exc)
+                            work.ocr_text = None
                         _emit("ocr", completed_ocr, work.item.media_id)
                 except PipelineError:
                     raise

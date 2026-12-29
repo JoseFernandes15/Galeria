@@ -1,22 +1,18 @@
 //! Diagnóstico manual do ambiente de IA ("Verificar ambiente de IA") via sonda Python isolada.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::media::configure_background_command;
+use crate::subprocess::{SubprocessError, SubprocessLimits, run_hidden_subprocess};
 
-use super::manager::{
-    WindowsJobObject, attach_job_or_kill, drain_stderr_stream, format_stderr_tail,
-    push_stderr_tail_line, resolve_worker_python_exe,
-};
+use super::manager::{format_stderr_tail, push_stderr_tail_line, resolve_worker_python_exe};
 use super::{MAX_NDJSON_LINE_BYTES, WorkerError, WorkerErrorCode, WorkerResult};
+
+const MAX_HEALTH_STDERR_BYTES: usize = 256 * 1024;
 
 const MIN_PYTHON_MAJOR: u32 = 3;
 const MIN_PYTHON_MINOR: u32 = 12;
@@ -530,10 +526,16 @@ fn append_probe_checks(probe: &PythonProbeOutput, checks: &mut Vec<HealthCheckIt
     gpu_info
 }
 
-enum ProbeStdoutRead {
-    Bytes(Vec<u8>),
-    TooLarge(usize),
-    IoError(String),
+fn stderr_bytes_to_tail_detail(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut tail = VecDeque::new();
+    for line in text.lines() {
+        push_stderr_tail_line(&mut tail, line);
+    }
+    format_stderr_tail(&tail)
 }
 
 fn run_probe_command(
@@ -542,202 +544,91 @@ fn run_probe_command(
     working_dir: &Path,
     timeout_ms: u64,
 ) -> WorkerResult<PythonProbeOutput> {
-    let job = WindowsJobObject::new()?;
-
     let mut cmd = Command::new(program);
     cmd.current_dir(working_dir)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env("PYTHONUTF8", "1")
         .env("PYTHONUNBUFFERED", "1");
-    configure_background_command(&mut cmd);
 
-    let mut child = cmd.spawn().map_err(|err| {
-        WorkerError::with_detail(
-            WorkerErrorCode::SpawnFailed,
-            "Falha ao executar sonda do ambiente Python.",
-            err.to_string(),
-        )
+    let output = run_hidden_subprocess(
+        &mut cmd,
+        SubprocessLimits {
+            timeout: Duration::from_millis(timeout_ms),
+            max_stdout_bytes: MAX_NDJSON_LINE_BYTES,
+            max_stderr_bytes: MAX_HEALTH_STDERR_BYTES,
+        },
+    )
+    .map_err(|err| match err {
+        SubprocessError::JobObject(detail) => WorkerError::with_detail(
+            WorkerErrorCode::JobObjectFailed,
+            "Falha ao associar sonda Python ao Win32 Job Object.",
+            detail,
+        ),
+        SubprocessError::BinaryNotFound(detail) | SubprocessError::SpawnFailed(detail) => {
+            WorkerError::with_detail(
+                WorkerErrorCode::SpawnFailed,
+                "Falha ao executar sonda do ambiente Python.",
+                detail,
+            )
+        }
+        SubprocessError::Timeout { timeout_ms, stderr } => {
+            let msg = format!("A sonda do ambiente de IA excedeu o tempo limite de {timeout_ms} ms.");
+            match stderr_bytes_to_tail_detail(&stderr.bytes) {
+                Some(detail) => WorkerError::with_detail(WorkerErrorCode::Timeout, msg, detail),
+                None => WorkerError::new(WorkerErrorCode::Timeout, msg),
+            }
+        }
+        SubprocessError::WaitFailed { detail, stderr } => {
+            let msg = "Não foi possível obter o código de saída da sonda Python.";
+            let full_detail = match stderr_bytes_to_tail_detail(&stderr.bytes) {
+                Some(tail) => format!("{detail}\n{tail}"),
+                None => detail,
+            };
+            WorkerError::with_detail(WorkerErrorCode::HealthCheckFailed, msg, full_detail)
+        }
     })?;
 
-    attach_job_or_kill(&mut child, |c| job.assign_child(c))?;
+    let tail_detail = stderr_bytes_to_tail_detail(&output.stderr.bytes);
 
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(WorkerError::new(
-            WorkerErrorCode::HealthCheckFailed,
-            "Pipe stdout da sonda Python indisponível.",
-        ));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(WorkerError::new(
-            WorkerErrorCode::HealthCheckFailed,
-            "Pipe stderr da sonda Python indisponível.",
-        ));
-    };
-
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let stdout_thread = thread::Builder::new()
-        .name("galeria-health-stdout".to_owned())
-        .spawn(move || {
-            let mut out = Vec::new();
-            let mut buf = [0u8; 8192];
-            let mut total = 0usize;
-            let mut overflowed = false;
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) => {
-                        let res = if overflowed {
-                            ProbeStdoutRead::TooLarge(total)
-                        } else {
-                            ProbeStdoutRead::Bytes(out)
-                        };
-                        let _ = stdout_tx.send(res);
-                        break;
-                    }
-                    Ok(n) => {
-                        total = total.saturating_add(n);
-                        if !overflowed {
-                            if out.len().saturating_add(n) > MAX_NDJSON_LINE_BYTES {
-                                overflowed = true;
-                                out.clear();
-                            } else {
-                                out.extend_from_slice(&buf[..n]);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let _ = stdout_tx.send(ProbeStdoutRead::IoError(err.to_string()));
-                        break;
-                    }
-                }
-            }
-        })
-        .map_err(|err| {
-            let _ = child.kill();
-            let _ = child.wait();
-            WorkerError::with_detail(
-                WorkerErrorCode::SpawnFailed,
-                "Falha ao criar thread leitora de stdout da sonda.",
-                err.to_string(),
-            )
-        })?;
-
-    let stderr_thread = thread::Builder::new()
-        .name("galeria-health-stderr".to_owned())
-        .spawn(move || {
-            let mut tail = VecDeque::new();
-            drain_stderr_stream(stderr, |line| push_stderr_tail_line(&mut tail, line));
-            tail
-        })
-        .map_err(|err| {
-            let _ = child.kill();
-            let _ = child.wait();
-            WorkerError::with_detail(
-                WorkerErrorCode::SpawnFailed,
-                "Falha ao criar thread drenadora de stderr da sonda.",
-                err.to_string(),
-            )
-        })?;
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut exit_status = None;
-    let mut timed_out = false;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(remaining.min(Duration::from_millis(25)));
-            }
-            Err(_) => break,
-        }
-    }
-
-    if timed_out || exit_status.is_none() {
-        let _ = child.kill();
-        exit_status = child.wait().ok();
-    }
-
-    // Fechar o Job Object garante que nenhum processo filho da sonda sobrevive.
-    drop(job);
-
-    let _ = stdout_thread.join();
-    let stderr_tail = stderr_thread.join().unwrap_or_default();
-    let tail_detail = format_stderr_tail(&stderr_tail);
-
-    if timed_out {
-        let msg = format!("A sonda do ambiente de IA excedeu o tempo limite de {timeout_ms} ms.");
-        return Err(match tail_detail {
-            Some(detail) => WorkerError::with_detail(WorkerErrorCode::Timeout, msg, detail),
-            None => WorkerError::new(WorkerErrorCode::Timeout, msg),
-        });
-    }
-
-    let Some(status) = exit_status else {
-        let msg = "Não foi possível obter o código de saída da sonda Python.";
-        return Err(match tail_detail {
-            Some(detail) => WorkerError::with_detail(WorkerErrorCode::HealthCheckFailed, msg, detail),
-            None => WorkerError::new(WorkerErrorCode::HealthCheckFailed, msg),
-        });
-    };
-
-    if !status.success() {
+    if !output.status.success() {
         let detail = match tail_detail {
-            Some(tail) => format!("exit_code={:?}\n{tail}", status.code()),
-            None => format!("exit_code={:?}", status.code()),
+            Some(tail) => format!("exit_code={:?}\n{tail}", output.status.code()),
+            None => format!("exit_code={:?}", output.status.code()),
         };
         return Err(WorkerError::with_detail(
             WorkerErrorCode::HealthCheckFailed,
-            format!("Sonda Python terminou com erro (código {:?}).", status.code()),
+            format!("Sonda Python terminou com erro (código {:?}).", output.status.code()),
             detail,
         ));
     }
 
-    match stdout_rx.recv_timeout(Duration::from_millis(500)) {
-        Ok(ProbeStdoutRead::Bytes(bytes)) => {
-            let raw = String::from_utf8(bytes).map_err(|err| {
-                WorkerError::with_detail(
-                    WorkerErrorCode::HealthCheckFailed,
-                    "Saída da sonda Python contém UTF-8 inválido.",
-                    err.to_string(),
-                )
-            })?;
-            parse_python_probe_output(&raw)
-        }
-        Ok(ProbeStdoutRead::TooLarge(bytes_read)) => Err(WorkerError::with_detail(
-            WorkerErrorCode::PayloadTooLarge,
-            "Saída da sonda Python excedeu o limite máximo permitido.",
-            format!("bytes_read={bytes_read}, max={MAX_NDJSON_LINE_BYTES}"),
-        )),
-        Ok(ProbeStdoutRead::IoError(detail)) => Err(WorkerError::with_detail(
+    if let Some(detail) = output.stdout.io_error {
+        return Err(WorkerError::with_detail(
             WorkerErrorCode::IpcReadFailed,
             "Falha ao ler stdout da sonda Python.",
             detail,
-        )),
-        Err(_) => {
-            let msg = "Nenhuma saída recebida da sonda Python.";
-            Err(match tail_detail {
-                Some(detail) => {
-                    WorkerError::with_detail(WorkerErrorCode::HealthCheckFailed, msg, detail)
-                }
-                None => WorkerError::new(WorkerErrorCode::HealthCheckFailed, msg),
-            })
-        }
+        ));
     }
+
+    if output.stdout.truncated {
+        return Err(WorkerError::with_detail(
+            WorkerErrorCode::PayloadTooLarge,
+            "Saída da sonda Python excedeu o limite máximo permitido.",
+            format!(
+                "bytes_read={}, max={MAX_NDJSON_LINE_BYTES}",
+                output.stdout.total_bytes
+            ),
+        ));
+    }
+
+    let raw = String::from_utf8(output.stdout.bytes).map_err(|err| {
+        WorkerError::with_detail(
+            WorkerErrorCode::HealthCheckFailed,
+            "Saída da sonda Python contém UTF-8 inválido.",
+            err.to_string(),
+        )
+    })?;
+    parse_python_probe_output(&raw)
 }
 
 pub fn check_ai_environment(config: &HealthCheckConfig) -> WorkerResult<EnvironmentHealthReport> {

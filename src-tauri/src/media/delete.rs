@@ -8,16 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::{params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
-use crate::db::Database;
+use crate::db::{Database, SQLITE_IN_CHUNK_SIZE};
+use crate::fs::PARTIAL_FULL_THRESHOLD_BYTES;
 use crate::fs::volume::VolumeResolver;
 use crate::media::thumbs::{ThumbCleanupReport, cleanup_unreferenced_thumbnails};
 use crate::media::{
     MediaError, MediaErrorCode, MediaResult, VerifiedRootCache,
     resolve_verified_media_path_with_cache, strip_extended_length_prefix,
 };
-
-const SMALL_FILE_FULL_HASH_THRESHOLD_BYTES: i64 = 131_072;
-const SQLITE_IN_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct DeleteGuard {
@@ -180,7 +178,7 @@ pub fn preview_delete_media(db: &Database, media_ids: &[i64]) -> MediaResult<Del
                     .blake3_full
                     .filter(|h| !h.is_empty())
                     .or_else(|| {
-                        (row.size_bytes <= SMALL_FILE_FULL_HASH_THRESHOLD_BYTES)
+                        (row.size_bytes <= PARTIAL_FULL_THRESHOLD_BYTES as i64)
                             .then_some(row.blake3_partial)
                             .flatten()
                             .filter(|h| !h.is_empty())
@@ -203,7 +201,7 @@ pub fn preview_delete_media(db: &Database, media_ids: &[i64]) -> MediaResult<Del
         )?;
         for hash in &candidate_hashes {
             let rows = group_stmt.query_map(
-                params![hash, SMALL_FILE_FULL_HASH_THRESHOLD_BYTES],
+                params![hash, PARTIAL_FULL_THRESHOLD_BYTES as i64],
                 |r| r.get::<_, i64>(0),
             )?;
             let mut group_ids = Vec::new();

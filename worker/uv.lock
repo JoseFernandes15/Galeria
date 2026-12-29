@@ -2246,7 +2246,9 @@ source = { editable = "." }
 dependencies = [
     { name = "hdbscan" },
     { name = "insightface" },
+    { name = "numpy" },
     { name = "onnxruntime-gpu" },
+    { name = "pillow" },
     { name = "rapidocr" },
     { name = "shazamio" },
     { name = "shazamio-core" },
@@ -2262,7 +2264,9 @@ dev = [
 requires-dist = [
     { name = "hdbscan", specifier = ">=0.8.44" },
     { name = "insightface", specifier = ">=2.2" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "onnxruntime-gpu", specifier = ">=1.21.0,<1.27" },
+    { name = "pillow", specifier = ">=11.0" },
     { name = "rapidocr", specifier = ">=3.10.1" },
     { name = "shazamio", specifier = ">=0.9.0" },
     { name = "shazamio-core", specifier = ">=2.0.0" },

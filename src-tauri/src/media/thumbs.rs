@@ -1,12 +1,11 @@
 //! Extração de metadados (`ffprobe`), cache atómica de miniaturas WebP (`ffmpeg`), limpeza condicional e protocolo `galeria-thumb`.
 
 use std::collections::BTreeSet;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -16,12 +15,14 @@ use crate::db::models::MediaType;
 use crate::fs::volume::VolumeResolver;
 use crate::media::{
     BundledBinaries, MediaError, MediaErrorCode, MediaResult, THUMB_MAX_DIMENSION,
-    THUMB_WEBP_QUALITY, configure_background_command, is_reparse_point, is_strict_subpath,
-    resolve_verified_media_path, strip_extended_length_prefix,
+    THUMB_WEBP_QUALITY, is_reparse_point, is_strict_subpath, resolve_verified_media_path,
+    strip_extended_length_prefix,
 };
-use crate::worker::manager::{WindowsJobObject, attach_job_or_kill};
+use crate::subprocess::{SubprocessError, SubprocessLimits, run_hidden_subprocess};
 
 pub const DEFAULT_MEDIA_SUBPROCESS_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_MEDIA_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_MEDIA_STDERR_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -341,107 +342,89 @@ fn parse_ffprobe_json(json_bytes: &[u8], media_type: MediaType) -> MediaResult<M
     })
 }
 
+fn run_command_output_with_limits(
+    cmd: &mut Command,
+    limits: SubprocessLimits,
+    binary_label: &str,
+) -> MediaResult<Output> {
+    let output = run_hidden_subprocess(cmd, limits).map_err(|err| match err {
+        SubprocessError::BinaryNotFound(detail) => MediaError::with_details(
+            MediaErrorCode::BinaryNotFound,
+            format!("Falha ao executar {binary_label}."),
+            detail,
+        ),
+        SubprocessError::JobObject(detail) => MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!("Falha ao associar {binary_label} ao Job Object."),
+            detail,
+        ),
+        SubprocessError::SpawnFailed(detail) => MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!("Falha ao executar {binary_label}."),
+            detail,
+        ),
+        SubprocessError::Timeout { timeout_ms, stderr } => MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!("{binary_label} excedeu o tempo limite de {timeout_ms} ms."),
+            String::from_utf8_lossy(&stderr.bytes).trim().to_owned(),
+        ),
+        SubprocessError::WaitFailed { detail, stderr } => {
+            let stderr_text = String::from_utf8_lossy(&stderr.bytes).trim().to_owned();
+            let combined = if stderr_text.is_empty() {
+                detail
+            } else {
+                format!("{detail}; {stderr_text}")
+            };
+            MediaError::with_details(
+                MediaErrorCode::ProcessFailed,
+                format!("Não foi possível obter o estado de saída de {binary_label}."),
+                combined,
+            )
+        }
+    })?;
+
+    if let Some(detail) = output.stdout.io_error {
+        return Err(MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!("Falha ao ler stdout de {binary_label}."),
+            detail,
+        ));
+    }
+    if output.stdout.truncated {
+        return Err(MediaError::with_details(
+            MediaErrorCode::ProcessFailed,
+            format!(
+                "Saída stdout de {binary_label} excedeu o limite máximo de {} bytes.",
+                limits.max_stdout_bytes
+            ),
+            format!(
+                "bytes_read={}, max={}",
+                output.stdout.total_bytes, limits.max_stdout_bytes
+            ),
+        ));
+    }
+
+    Ok(Output {
+        status: output.status,
+        stdout: output.stdout.bytes,
+        stderr: output.stderr.bytes,
+    })
+}
+
 fn run_command_output_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     binary_label: &str,
 ) -> MediaResult<Output> {
-    let job = WindowsJobObject::new().map_err(|err| {
-        MediaError::with_details(
-            MediaErrorCode::ProcessFailed,
-            format!("Falha ao preparar Job Object para {binary_label}."),
-            err.to_string(),
-        )
-    })?;
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|err| {
-        let code = if err.kind() == ErrorKind::NotFound {
-            MediaErrorCode::BinaryNotFound
-        } else {
-            MediaErrorCode::ProcessFailed
-        };
-        MediaError::with_details(code, format!("Falha ao executar {binary_label}."), err.to_string())
-    })?;
-
-    attach_job_or_kill(&mut child, |c| job.assign_child(c)).map_err(|err| {
-        MediaError::with_details(
-            MediaErrorCode::ProcessFailed,
-            format!("Falha ao associar {binary_label} ao Job Object."),
-            err.to_string(),
-        )
-    })?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(remaining.min(Duration::from_millis(20)));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                break child.wait().ok();
-            }
-        }
-    };
-
-    // Fecha o Job Object antes de juntar threads para encerrar eventuais processos filhos.
-    drop(job);
-
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
-
-    if timed_out {
-        return Err(MediaError::with_details(
-            MediaErrorCode::ProcessFailed,
-            format!(
-                "{binary_label} excedeu o tempo limite de {} ms.",
-                timeout.as_millis()
-            ),
-            String::from_utf8_lossy(&stderr).trim().to_owned(),
-        ));
-    }
-
-    let Some(status) = status else {
-        return Err(MediaError::new(
-            MediaErrorCode::ProcessFailed,
-            format!("Não foi possível obter o estado de saída de {binary_label}."),
-        ));
-    };
-
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    run_command_output_with_limits(
+        cmd,
+        SubprocessLimits {
+            timeout,
+            max_stdout_bytes: MAX_MEDIA_STDOUT_BYTES,
+            max_stderr_bytes: MAX_MEDIA_STDERR_BYTES,
+        },
+        binary_label,
+    )
 }
 
 pub fn probe_media_metadata(
@@ -459,7 +442,6 @@ pub fn probe_media_metadata(
 
     let input_path = strip_extended_length_prefix(media_path);
     let mut cmd = Command::new(ffprobe_path);
-    configure_background_command(&mut cmd);
     cmd.args([
         "-v",
         "error",
@@ -510,7 +492,6 @@ fn run_ffmpeg_thumb(
     let quality = THUMB_WEBP_QUALITY.to_string();
 
     let mut cmd = Command::new(ffmpeg_path);
-    configure_background_command(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
 
     if let Some(ms) = seek_ms
@@ -936,10 +917,14 @@ pub fn resolve_default_thumbs_dir(app_data_dir: Option<PathBuf>) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::db::TestTempDir;
     use crate::media::tests::TestStaticResolver;
-    use crate::media::{LONG_VIDEO_THRESHOLD_MS, resolve_bundled_binaries};
+    use crate::media::{
+        LONG_VIDEO_THRESHOLD_MS, configure_background_command, resolve_bundled_binaries,
+    };
 
     const TEST_GUID: &str = r"\\?\Volume{a1b2c3d4-e5f6-7890-abcd-ef1234567890}\";
 
@@ -1162,15 +1147,57 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn run_command_output_with_timeout_kills_hanging_subprocess() {
+    fn run_command_output_with_timeout_kills_hanging_subprocess_and_bounds_streams() {
         let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
-        configure_background_command(&mut cmd);
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]);
         let started = Instant::now();
         let err = run_command_output_with_timeout(&mut cmd, Duration::from_millis(350), "test")
             .unwrap_err();
         assert_eq!(err.code, MediaErrorCode::ProcessFailed);
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Stderr inundado fica limitado sem bloquear nem falhar sucesso de saída.
+        let mut stderr_cmd =
+            Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        stderr_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Error.Write('E' * 4096)",
+        ]);
+        let bounded = run_command_output_with_limits(
+            &mut stderr_cmd,
+            SubprocessLimits {
+                timeout: Duration::from_secs(10),
+                max_stdout_bytes: 1024,
+                max_stderr_bytes: 256,
+            },
+            "ffmpeg",
+        )
+        .unwrap();
+        assert!(bounded.status.success());
+        assert_eq!(bounded.stderr.len(), 256);
+
+        // Stdout acima do teto devolve ProcessFailed tipado.
+        let mut stdout_cmd =
+            Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        stdout_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Out.Write('O' * 2048)",
+        ]);
+        let overflow_err = run_command_output_with_limits(
+            &mut stdout_cmd,
+            SubprocessLimits {
+                timeout: Duration::from_secs(10),
+                max_stdout_bytes: 256,
+                max_stderr_bytes: 256,
+            },
+            "ffprobe",
+        )
+        .unwrap_err();
+        assert_eq!(overflow_err.code, MediaErrorCode::ProcessFailed);
     }
 
     #[test]

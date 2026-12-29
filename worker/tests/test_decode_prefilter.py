@@ -252,8 +252,50 @@ def test_probe_video_info_parses_json_and_uses_no_window(
     assert info.has_video is True
     assert info.has_audio is True
     assert info.codec_name == "h264"
+    assert "format=duration:stream=codec_type,codec_name,width,height,duration" in captured["cmd"]
     if sys.platform == "win32":
         assert captured["kwargs"]["creationflags"] == subprocess.CREATE_NO_WINDOW
+
+
+def test_probe_video_info_falls_back_to_stream_duration_when_format_duration_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media = tmp_path / "clip.mkv"
+    media.write_bytes(b"stub")
+    ffprobe_exe = tmp_path / "ffprobe.exe"
+    ffprobe_exe.write_bytes(b"exe")
+
+    captured: dict[str, Any] = {}
+    probe_json = json.dumps(
+        {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "vp9",
+                    "width": 1280,
+                    "height": 720,
+                    "duration": "95.250",
+                },
+                {"codec_type": "audio", "codec_name": "opus"},
+            ],
+            "format": {},
+        }
+    ).encode("utf-8")
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProcess:
+        captured["cmd"] = cmd
+        return _FakeProcess(returncode=0, stdout=probe_json)
+
+    monkeypatch.setattr("worker.decode.subprocess.Popen", _fake_popen)
+    info = probe_video_info(media, DecodeConfig(ffprobe_path=ffprobe_exe))
+
+    assert "format=duration:stream=codec_type,codec_name,width,height,duration" in captured["cmd"]
+    assert info.duration_ms == 95_250
+    assert info.width == 1280
+    assert info.height == 720
+    assert info.codec_name == "vp9"
+    assert info.has_video is True
+    assert info.has_audio is True
 
 
 def test_decode_video_skips_long_video_without_ffmpeg(

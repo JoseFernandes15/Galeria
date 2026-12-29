@@ -7,14 +7,12 @@ use std::time::Instant;
 use rusqlite::{Row, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{Database, MediaType};
+use crate::db::{Database, MediaType, SQLITE_IN_CHUNK_SIZE};
 use crate::search::{
-    DEFAULT_SEARCH_LIMIT, DEFAULT_VECTOR_CANDIDATES, MAX_SEARCH_LIMIT, SearchError,
-    SearchErrorCode, SearchFilters, SearchResult, TextEmbedder, VectorIndex,
-    append_person_and_tag_filters, build_fts_match_query,
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchError, SearchErrorCode, SearchFilters,
+    SearchResult, TextEmbedder, VectorIndex, append_person_and_tag_filters, build_fts_match_query,
 };
 
-const SQLITE_IN_CHUNK_SIZE: usize = 500;
 const VISUAL_AI_CANDIDATE_BUDGET: usize = MAX_SEARCH_LIMIT * 2;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -263,14 +261,14 @@ fn execute_visual_ai_search(
 
     let query_embedding = embedder.encode_text(&request.query)?;
     // Orçamento fixo independente de offset garante total_matched e páginas estáveis sob qualquer ordenação.
-    let candidate_budget = DEFAULT_VECTOR_CANDIDATES
-        .max(VISUAL_AI_CANDIDATE_BUDGET)
-        .min(index_len);
+    let candidate_budget = VISUAL_AI_CANDIDATE_BUDGET.min(index_len);
 
     let has_filters =
         !request.filters.person_ids.is_empty() || !request.filters.tag_ids.is_empty();
-    let candidates = if has_filters {
-        let allowed_keys: HashSet<u64> = db.with_conn(|conn| {
+
+    // Executa allowed_keys, pesquisa vetorial e leitura final sob a mesma ligação SQLite para consistência.
+    let aggregated: SearchResult<HashMap<i64, SearchHit>> = db.with_conn(|conn| {
+        let candidates = if has_filters {
             let mut sql = String::from(
                 "SELECT mf.usearch_key \
                  FROM media_frames mf \
@@ -284,57 +282,61 @@ fn execute_visual_ai_search(
             let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
                 row.get::<_, i64>(0)
             })?;
-            let mut set = HashSet::new();
+            let mut allowed_keys = HashSet::new();
             for row in rows {
                 if let Ok(key) = u64::try_from(row?) {
-                    set.insert(key);
+                    allowed_keys.insert(key);
                 }
             }
-            Ok(set)
-        })?;
 
-        if allowed_keys.is_empty() {
-            return Ok((0, Vec::new()));
-        }
+            if allowed_keys.is_empty() {
+                return Ok(Ok(HashMap::new()));
+            }
 
-        let k = candidate_budget.min(allowed_keys.len());
-        index.filtered_search(&query_embedding, k, |key| allowed_keys.contains(&key))?
-    } else {
-        index.search(&query_embedding, candidate_budget)?
-    };
-    if candidates.is_empty() {
-        return Ok((0, Vec::new()));
-    }
-
-    let mut key_to_similarity: HashMap<i64, f32> = HashMap::with_capacity(candidates.len());
-    let mut keys: Vec<i64> = Vec::with_capacity(candidates.len());
-    for cand in candidates {
-        let Ok(key_i64) = i64::try_from(cand.usearch_key) else {
-            continue;
+            let k = candidate_budget.min(allowed_keys.len());
+            match index.filtered_search(&query_embedding, k, |key| allowed_keys.contains(&key)) {
+                Ok(cands) => cands,
+                Err(err) => return Ok(Err(err)),
+            }
+        } else {
+            match index.search(&query_embedding, candidate_budget) {
+                Ok(cands) => cands,
+                Err(err) => return Ok(Err(err)),
+            }
         };
-        match key_to_similarity.get_mut(&key_i64) {
-            Some(best) => {
-                if cand.similarity > *best {
-                    *best = cand.similarity;
+
+        if candidates.is_empty() {
+            return Ok(Ok(HashMap::new()));
+        }
+
+        let mut key_to_similarity: HashMap<i64, f32> = HashMap::with_capacity(candidates.len());
+        let mut keys: Vec<i64> = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let Ok(key_i64) = i64::try_from(cand.usearch_key) else {
+                continue;
+            };
+            match key_to_similarity.get_mut(&key_i64) {
+                Some(best) => {
+                    if cand.similarity > *best {
+                        *best = cand.similarity;
+                    }
+                }
+                None => {
+                    key_to_similarity.insert(key_i64, cand.similarity);
+                    keys.push(key_i64);
                 }
             }
-            None => {
-                key_to_similarity.insert(key_i64, cand.similarity);
-                keys.push(key_i64);
-            }
         }
-    }
 
-    if keys.is_empty() {
-        return Ok((0, Vec::new()));
-    }
+        if keys.is_empty() {
+            return Ok(Ok(HashMap::new()));
+        }
 
-    let aggregated: HashMap<i64, SearchHit> = db.with_conn(|conn| {
         let mut by_media: HashMap<i64, SearchHit> = HashMap::new();
 
         for chunk in keys.chunks(SQLITE_IN_CHUNK_SIZE) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
-            let mut sql = format!(
+            let sql = format!(
                 "SELECT mf.usearch_key, mf.timestamp_ms, \
                         m.id, m.root_id, m.rel_path, m.media_type, m.size_bytes, \
                         m.mtime_ns, m.created_at_ms, m.width, m.height, \
@@ -343,8 +345,7 @@ fn execute_visual_ai_search(
                  INNER JOIN media_items m ON m.id = mf.media_id \
                  WHERE mf.usearch_key IN ({placeholders}) AND m.status = 'ok'"
             );
-            let mut params: Vec<Value> = chunk.iter().map(|&k| Value::Integer(k)).collect();
-            append_person_and_tag_filters(&mut sql, &mut params, "m", &request.filters);
+            let params: Vec<Value> = chunk.iter().map(|&k| Value::Integer(k)).collect();
 
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
@@ -379,8 +380,9 @@ fn execute_visual_ai_search(
             }
         }
 
-        Ok(by_media)
+        Ok(Ok(by_media))
     })?;
+    let aggregated = aggregated?;
 
     let mut hits: Vec<SearchHit> = aggregated.into_values().collect();
     let total_matched = hits.len();

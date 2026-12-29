@@ -1,14 +1,11 @@
-//! Sanitização segura de consultas FTS5, pesquisa textual `MATCH` com ranking `bm25`
-//! e construtor SQL de filtros `AND` para Pessoas e Etiquetas.
+//! Sanitização segura de consultas FTS5 e construtor SQL de filtros `AND`
+//! para Pessoas e Etiquetas.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use rusqlite::{params_from_iter, types::Value};
+use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
-
-use crate::db::Database;
-use crate::search::SearchResult;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -17,13 +14,6 @@ pub struct SearchFilters {
     pub person_ids: Vec<i64>,
     #[serde(default)]
     pub tag_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FtsMatch {
-    pub media_id: i64,
-    pub bm25_score: f64,
 }
 
 fn is_combining_mark(ch: char) -> bool {
@@ -91,7 +81,7 @@ fn dedup_ids(ids: &[i64]) -> Vec<i64> {
     unique
 }
 
-/// Acrescenta cláusulas `EXISTS` parametrizadas em lógica estritamente `AND` para Pessoas e Etiquetas.
+/// Acrescenta cláusulas SQL parametrizadas em lógica estritamente `AND` para Pessoas e Etiquetas.
 pub fn append_person_and_tag_filters(
     sql: &mut String,
     params: &mut Vec<Value>,
@@ -108,7 +98,7 @@ pub fn append_person_and_tag_filters(
     for person_id in dedup_ids(&filters.person_ids) {
         let _ = write!(
             sql,
-            " AND (EXISTS (SELECT 1 FROM face_detections fd WHERE fd.media_id = {media_alias}.id AND fd.person_id = ? AND fd.is_false_positive = 0) OR EXISTS (SELECT 1 FROM media_person_manual mpm WHERE mpm.media_id = {media_alias}.id AND mpm.person_id = ?))"
+            " AND {media_alias}.id IN (SELECT media_id FROM face_detections WHERE person_id = ? AND is_false_positive = 0 UNION SELECT media_id FROM media_person_manual WHERE person_id = ?)"
         );
         params.push(Value::Integer(person_id));
         params.push(Value::Integer(person_id));
@@ -123,73 +113,13 @@ pub fn append_person_and_tag_filters(
     }
 }
 
-/// Executa pesquisa FTS5 sobre `media_fts` filtrando `m.status = 'ok'` e filtros combináveis `AND`.
-pub fn search_fts(
-    db: &Database,
-    raw_query: &str,
-    filters: &SearchFilters,
-    limit: usize,
-    offset: usize,
-) -> SearchResult<(usize, Vec<FtsMatch>)> {
-    let Some(match_query) = build_fts_match_query(raw_query) else {
-        return Ok((0, Vec::new()));
-    };
-
-    let result = db.with_conn(|conn| {
-        let mut base_sql = String::from(
-            "FROM media_fts \
-             INNER JOIN media_items m ON m.id = media_fts.rowid \
-             WHERE media_fts MATCH ? AND m.status = 'ok'",
-        );
-        let mut base_params = vec![Value::Text(match_query)];
-        append_person_and_tag_filters(&mut base_sql, &mut base_params, "m", filters);
-
-        let count_sql = format!("SELECT COUNT(*) {base_sql}");
-        let total_i64: i64 =
-            conn.query_row(&count_sql, params_from_iter(base_params.iter()), |row| {
-                row.get(0)
-            })?;
-        let total_matched = usize::try_from(total_i64).unwrap_or(0);
-
-        if total_matched == 0 || limit == 0 {
-            return Ok((total_matched, Vec::new()));
-        }
-
-        let mut page_params = base_params;
-        page_params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-        page_params.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
-
-        let page_sql = format!(
-            "SELECT m.id, bm25(media_fts) AS rank_score \
-             {base_sql} \
-             ORDER BY rank_score ASC, m.created_at_ms DESC, m.id DESC \
-             LIMIT ? OFFSET ?"
-        );
-        let mut stmt = conn.prepare(&page_sql)?;
-        let rows = stmt.query_map(params_from_iter(page_params.iter()), |row| {
-            Ok(FtsMatch {
-                media_id: row.get(0)?,
-                bm25_score: row.get(1)?,
-            })
-        })?;
-
-        let mut matches = Vec::new();
-        for row in rows {
-            matches.push(row?);
-        }
-
-        Ok((total_matched, matches))
-    })?;
-
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use rusqlite::params;
 
     use super::*;
-    use crate::db::sync_media_fts;
+    use crate::db::{Database, sync_media_fts};
+    use crate::search::query::{SearchMode, SearchRequest, execute_search};
 
     fn seed_test_db() -> (Database, i64, i64, i64, i64, i64, i64, i64) {
         let db = Database::open_in_memory().unwrap();
@@ -321,30 +251,45 @@ mod tests {
         assert_eq!(build_fts_match_query("  *** --- :: \"'()^{}  "), None);
     }
 
+    fn fts_request(query: &str, filters: SearchFilters) -> SearchRequest {
+        SearchRequest {
+            mode: SearchMode::Fts,
+            query: query.to_owned(),
+            filters,
+            sort: None,
+            limit: Some(50),
+            offset: Some(0),
+        }
+    }
+
     #[test]
-    fn search_fts_handles_diacritics_hostile_queries_and_strict_and_filters() {
+    fn execute_search_fts_handles_diacritics_hostile_queries_and_strict_and_filters() {
         let (db, m_all, m_fp, _m_missing, person_a, person_b, tag_1, tag_2) = seed_test_db();
 
         // Diacríticos com e sem acento encontram os mesmos itens 'ok'.
-        let (total_no_acc, hits_no_acc) =
-            search_fts(&db, "sao joao", &SearchFilters::default(), 50, 0).unwrap();
-        let (total_acc, hits_acc) =
-            search_fts(&db, "São João", &SearchFilters::default(), 50, 0).unwrap();
-        assert_eq!(total_no_acc, 1);
-        assert_eq!(total_acc, 1);
-        assert_eq!(hits_no_acc[0].media_id, m_all);
-        assert_eq!(hits_acc[0].media_id, m_all);
+        let resp_no_acc =
+            execute_search(&db, None, None, &fts_request("sao joao", SearchFilters::default()))
+                .unwrap();
+        let resp_acc =
+            execute_search(&db, None, None, &fts_request("São João", SearchFilters::default()))
+                .unwrap();
+        assert_eq!(resp_no_acc.total_matched, 1);
+        assert_eq!(resp_acc.total_matched, 1);
+        assert_eq!(resp_no_acc.items[0].media_id, m_all);
+        assert_eq!(resp_acc.items[0].media_id, m_all);
 
         // Sintaxe hostil nunca gera erro SQL.
         for hostile in ["\"unclosed", "a:b (c) -d * OR NOT", "café: (praia) -foo*"] {
-            let _ = search_fts(&db, hostile, &SearchFilters::default(), 50, 0).unwrap();
+            let _ = execute_search(&db, None, None, &fts_request(hostile, SearchFilters::default()))
+                .unwrap();
         }
 
         // 'cafe' sem filtros devolve os 2 itens 'ok' e exclui 'missing'.
-        let (total_cafe, hits_cafe) =
-            search_fts(&db, "cafe", &SearchFilters::default(), 50, 0).unwrap();
-        assert_eq!(total_cafe, 2);
-        let ids: Vec<i64> = hits_cafe.iter().map(|h| h.media_id).collect();
+        let resp_cafe =
+            execute_search(&db, None, None, &fts_request("cafe", SearchFilters::default()))
+                .unwrap();
+        assert_eq!(resp_cafe.total_matched, 2);
+        let ids: Vec<i64> = resp_cafe.items.iter().map(|h| h.media_id).collect();
         assert!(ids.contains(&m_all));
         assert!(ids.contains(&m_fp));
 
@@ -354,10 +299,129 @@ mod tests {
             person_ids: vec![person_a, person_b, person_a],
             tag_ids: vec![tag_1, tag_2, tag_2],
         };
-        let (total_strict, hits_strict) =
-            search_fts(&db, "café", &strict_filters, 50, 0).unwrap();
-        assert_eq!(total_strict, 1);
-        assert_eq!(hits_strict[0].media_id, m_all);
+        let resp_strict =
+            execute_search(&db, None, None, &fts_request("café", strict_filters)).unwrap();
+        assert_eq!(resp_strict.total_matched, 1);
+        assert_eq!(resp_strict.items[0].media_id, m_all);
+    }
+
+    #[test]
+    fn person_union_filter_covers_valid_face_false_positive_manual_and_multi_person_and() {
+        let db = Database::open_in_memory().unwrap();
+        let (m_face_only, m_fp_only, m_manual_only, m_both, person_a, person_b) = db
+            .with_transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO library_roots (volume_guid, mount_path, label) VALUES ('v1', 'C:\\Lib', 'Lib')",
+                    params![],
+                )?;
+                let root_id = tx.last_insert_rowid();
+
+                tx.execute("INSERT INTO persons (name, state) VALUES ('Ana', 'named')", params![])?;
+                let person_a = tx.last_insert_rowid();
+                tx.execute("INSERT INTO persons (name, state) VALUES ('Bruno', 'named')", params![])?;
+                let person_b = tx.last_insert_rowid();
+
+                let add_item = |rel: &str, created: i64| -> rusqlite::Result<i64> {
+                    tx.execute(
+                        "INSERT INTO media_items (root_id, rel_path, media_type, size_bytes, mtime_ns, created_at_ms, status)
+                         VALUES (?1, ?2, 'image', 100, 1, ?3, 'ok')",
+                        params![root_id, rel, created],
+                    )?;
+                    Ok(tx.last_insert_rowid())
+                };
+
+                let m_face_only = add_item("face_a.jpg", 100)?;
+                let m_fp_only = add_item("fp_a.jpg", 200)?;
+                let m_manual_only = add_item("manual_b.jpg", 300)?;
+                let m_both = add_item("both_ab.jpg", 400)?;
+
+                // m_face_only: deteção facial válida para Ana.
+                tx.execute(
+                    "INSERT INTO face_detections (media_id, frame_ms, bbox_json, det_score, embedding_blob, person_id, is_false_positive)
+                     VALUES (?1, 0, '[0,0,10,10]', 0.99, X'0102', ?2, 0)",
+                    params![m_face_only, person_a],
+                )?;
+                // m_fp_only: falso positivo para Ana (deve ser excluído).
+                tx.execute(
+                    "INSERT INTO face_detections (media_id, frame_ms, bbox_json, det_score, embedding_blob, person_id, is_false_positive)
+                     VALUES (?1, 0, '[0,0,10,10]', 0.95, X'0102', ?2, 1)",
+                    params![m_fp_only, person_a],
+                )?;
+                // m_manual_only: associação manual para Bruno.
+                tx.execute(
+                    "INSERT INTO media_person_manual (media_id, person_id) VALUES (?1, ?2)",
+                    params![m_manual_only, person_b],
+                )?;
+                // m_both: Ana (face válida) + Bruno (associação manual).
+                tx.execute(
+                    "INSERT INTO face_detections (media_id, frame_ms, bbox_json, det_score, embedding_blob, person_id, is_false_positive)
+                     VALUES (?1, 0, '[0,0,10,10]', 0.98, X'0102', ?2, 0)",
+                    params![m_both, person_a],
+                )?;
+                tx.execute(
+                    "INSERT INTO media_person_manual (media_id, person_id) VALUES (?1, ?2)",
+                    params![m_both, person_b],
+                )?;
+
+                Ok((m_face_only, m_fp_only, m_manual_only, m_both, person_a, person_b))
+            })
+            .unwrap();
+
+        // Pessoa A: inclui deteção válida e m_both, exclui falso positivo.
+        let res_a = execute_search(
+            &db,
+            None,
+            None,
+            &fts_request(
+                "",
+                SearchFilters {
+                    person_ids: vec![person_a],
+                    tag_ids: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let ids_a: Vec<i64> = res_a.items.iter().map(|h| h.media_id).collect();
+        assert_eq!(res_a.total_matched, 2);
+        assert!(ids_a.contains(&m_face_only));
+        assert!(ids_a.contains(&m_both));
+        assert!(!ids_a.contains(&m_fp_only));
+
+        // Pessoa B (manual): inclui m_manual_only e m_both.
+        let res_b = execute_search(
+            &db,
+            None,
+            None,
+            &fts_request(
+                "",
+                SearchFilters {
+                    person_ids: vec![person_b],
+                    tag_ids: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let ids_b: Vec<i64> = res_b.items.iter().map(|h| h.media_id).collect();
+        assert_eq!(res_b.total_matched, 2);
+        assert!(ids_b.contains(&m_manual_only));
+        assert!(ids_b.contains(&m_both));
+
+        // Pessoa A AND Pessoa B: apenas m_both.
+        let res_ab = execute_search(
+            &db,
+            None,
+            None,
+            &fts_request(
+                "",
+                SearchFilters {
+                    person_ids: vec![person_a, person_b],
+                    tag_ids: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(res_ab.total_matched, 1);
+        assert_eq!(res_ab.items[0].media_id, m_both);
     }
 
     #[test]
@@ -371,5 +435,6 @@ mod tests {
         append_person_and_tag_filters(&mut sql, &mut params, "m", &filters);
         // 2 pessoas únicas (2 params cada) + 1 etiqueta única (1 param) = 5 params.
         assert_eq!(params.len(), 5);
+        assert!(sql.contains("UNION SELECT media_id FROM media_person_manual WHERE person_id = ?"));
     }
 }

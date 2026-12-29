@@ -139,6 +139,17 @@ pub(crate) fn scan_root_with_snapshots(
     root: &LibraryRoot,
     snapshots: Vec<ExistingMediaSnapshot>,
 ) -> FsResult<RootScanResult> {
+    scan_root_with_metadata_fn(root, snapshots, |path| std::fs::symlink_metadata(path))
+}
+
+fn scan_root_with_metadata_fn<F>(
+    root: &LibraryRoot,
+    snapshots: Vec<ExistingMediaSnapshot>,
+    mut symlink_meta_fn: F,
+) -> FsResult<RootScanResult>
+where
+    F: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+{
     let root_path = Path::new(&root.mount_path);
     let mut existing_map: HashMap<String, ExistingMediaSnapshot> =
         HashMap::with_capacity(snapshots.len());
@@ -207,7 +218,7 @@ pub(crate) fn scan_root_with_snapshots(
             let entry_path = entry.path();
             let file_name = entry.file_name();
 
-            let meta = match std::fs::symlink_metadata(&entry_path) {
+            let meta = match symlink_meta_fn(&entry_path) {
                 Ok(meta) => meta,
                 Err(err) => {
                     if let Some(media_type) = classify_media_type(&entry_path)
@@ -229,6 +240,9 @@ pub(crate) fn scan_root_with_snapshots(
                             "Falha ao ler metadados de '{}': {err}",
                             entry_path.display()
                         ));
+                        if let Ok(rel_dir) = normalize_rel_path(root_path, &entry_path) {
+                            failed_dir_prefixes.push(format!("{}/", rel_path_key(&rel_dir)));
+                        }
                     }
                     continue;
                 }
@@ -384,12 +398,14 @@ fn filter_missing_candidates(
     failed_dir_prefixes: &[String],
     root_dir_had_entry_error: bool,
 ) -> Vec<ExistingMediaSnapshot> {
+    if root_dir_had_entry_error {
+        return Vec::new();
+    }
     let mut missing_candidates: Vec<ExistingMediaSnapshot> = existing_map
         .into_iter()
         .filter(|(key, snap)| {
             snap.status == MediaStatus::Ok
                 && !seen_keys.contains(key)
-                && !(root_dir_had_entry_error && !key.contains('/'))
                 && !failed_dir_prefixes
                     .iter()
                     .any(|prefix| key.starts_with(prefix))
@@ -498,10 +514,90 @@ mod tests {
         let ids: Vec<i64> = missing.iter().map(|s| s.id).collect();
         assert_eq!(ids, vec![3, 4]);
 
-        // Erro de entrada na pasta raiz protege ficheiros diretos da raiz, mas não subpastas saudáveis.
+        // Erro de entrada na pasta raiz pode ocultar subpastas inteiras, pelo que devolve coleção vazia.
         let missing_with_root_err = filter_missing_candidates(map, &seen, &prefixes, true);
-        let ids_root_err: Vec<i64> = missing_with_root_err.iter().map(|s| s.id).collect();
-        assert_eq!(ids_root_err, vec![3]);
+        assert!(missing_with_root_err.is_empty());
+    }
+
+    #[test]
+    fn root_entry_error_protects_nested_subdir_files_from_false_missing() {
+        let mut map = HashMap::new();
+        for (id, rel_path) in [
+            (1, "root_only.jpg"),
+            (2, "sub/a.jpg"),
+            (3, "sub/nested/b.mp4"),
+        ] {
+            map.insert(
+                rel_path_key(rel_path),
+                ExistingMediaSnapshot {
+                    id,
+                    root_id: 1,
+                    rel_path: rel_path.to_owned(),
+                    size_bytes: 10,
+                    mtime_ns: 1,
+                    blake3_partial: Some("aaaa".to_owned()),
+                    blake3_full: None,
+                    status: MediaStatus::Ok,
+                },
+            );
+        }
+
+        let missing = filter_missing_candidates(map, &HashSet::new(), &[], true);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn symlink_metadata_failure_on_subdir_protects_descendants_from_false_missing() {
+        let dir = TestTempDir::new("scanner-subdir-meta-err");
+        let root_dir = dir.path().join("lib");
+        let failing_sub = root_dir.join("inaccessible_sub");
+        let sibling_sub = root_dir.join("inaccessible_sub_sibling");
+        let healthy_sub = root_dir.join("healthy");
+        std::fs::create_dir_all(&failing_sub).unwrap();
+        std::fs::create_dir_all(&sibling_sub).unwrap();
+        std::fs::create_dir_all(&healthy_sub).unwrap();
+
+        let healthy_file = healthy_sub.join("ok.jpg");
+        std::fs::write(&healthy_file, b"ok-img").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let root = make_root(&db, &root_dir);
+
+        let make_snap = |id: i64, rel_path: &str| ExistingMediaSnapshot {
+            id,
+            root_id: root.id,
+            rel_path: rel_path.to_owned(),
+            size_bytes: 10,
+            mtime_ns: 1,
+            blake3_partial: Some("aaaa".to_owned()),
+            blake3_full: None,
+            status: MediaStatus::Ok,
+        };
+
+        let snapshots = vec![
+            make_snap(1, "inaccessible_sub/protected.jpg"),
+            make_snap(2, "inaccessible_sub/deep/protected_nested.mp4"),
+            make_snap(3, "inaccessible_sub_sibling/really_deleted.jpg"),
+            make_snap(4, "healthy/ok.jpg"),
+            make_snap(5, "really_deleted_root.jpg"),
+        ];
+
+        let result = scan_root_with_metadata_fn(&root, snapshots, |path| {
+            if path == failing_sub {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated symlink_metadata failure",
+                ))
+            } else {
+                std::fs::symlink_metadata(path)
+            }
+        })
+        .unwrap();
+
+        assert_eq!(result.dir_errors.len(), 1);
+        let missing_ids: Vec<i64> = result.missing_candidates.iter().map(|s| s.id).collect();
+        // Ficheiros sob `inaccessible_sub/` ficam protegidos; subpasta irmã e raiz realmente apagados continuam candidatos.
+        assert_eq!(missing_ids, vec![3, 5]);
     }
 
     #[test]

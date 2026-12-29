@@ -313,6 +313,9 @@ def test_siglip_vision_encoder_onnx_provider_options_and_subbatching(
             recorded["path"] = path
             recorded["providers"] = providers
 
+        def get_providers(self) -> list[str]:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
         def get_inputs(self) -> list[_FakeNode]:
             return [_FakeNode("pixel_values", "tensor(float16)", ["N", 3, 384, 384])]
 
@@ -351,6 +354,64 @@ def test_siglip_vision_encoder_onnx_provider_options_and_subbatching(
     with pytest.raises(VisionError) as closed_err:
         encoder.encode_frames(frames[:1])
     assert closed_err.value.code == VisionErrorCode.SESSION_CLOSED
+
+    # Diretório local (antigo caminho PyTorch/HF) é rejeitado: SigLIP 2 é apenas ONNX.
+    model_dir = tmp_path / "hf_checkpoint_dir"
+    model_dir.mkdir()
+    with pytest.raises(VisionError) as dir_err:
+        SiglipVisionEncoder(SiglipVisionConfig(model_path=model_dir))
+    assert dir_err.value.code == VisionErrorCode.INVALID_INPUT
+
+
+def test_siglip_vision_encoder_rejects_silent_cpu_fallback_in_gpu_only_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_file = tmp_path / "siglip2_vision_fp16.onnx"
+    model_file.write_bytes(b"fake-onnx")
+    created_sessions: list[Any] = []
+
+    class _FakeNode:
+        def __init__(self, name: str, typ: str, shape: list[Any]) -> None:
+            self.name = name
+            self.type = typ
+            self.shape = shape
+
+    class _CpuFallbackSession:
+        def __init__(self, path: str, providers: list[Any]) -> None:
+            self.closed = False
+            created_sessions.append(self)
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+        def get_inputs(self) -> list[_FakeNode]:
+            return [_FakeNode("pixel_values", "tensor(float16)", ["N", 3, 384, 384])]
+
+        def get_outputs(self) -> list[_FakeNode]:
+            return [_FakeNode("image_embeds", "tensor(float16)", ["N", SIGLIP_VECTOR_DIM])]
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = _CpuFallbackSession  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    with pytest.raises(VisionError) as exc_info:
+        SiglipVisionEncoder(
+            SiglipVisionConfig(model_path=model_file, use_cuda=True, allow_cpu_fallback=False)
+        )
+    assert exc_info.value.code == VisionErrorCode.BACKEND_UNAVAILABLE
+    assert len(created_sessions) == 1
+    assert created_sessions[0].closed is True
+
+    # Com allow_cpu_fallback=True, a sessão CPU é permitida.
+    with SiglipVisionEncoder(
+        SiglipVisionConfig(model_path=model_file, use_cuda=True, allow_cpu_fallback=True)
+    ) as fallback_encoder:
+        assert not fallback_encoder.is_closed
 
 
 # ---------------------------------------------------------------------------
@@ -508,10 +569,23 @@ def test_rapidocr_v6_missing_weights_and_engine_preset(
             self.txts = txts
             self.scores = scores
 
-    class _FakeSubSession:
-        def __init__(self) -> None:
+    class _FakeInnerOrtSession:
+        def __init__(self, providers: list[str]) -> None:
+            self._providers = providers
             self.closed = False
-            self.session = object()
+
+        def get_providers(self) -> list[str]:
+            return list(self._providers)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeSubSession:
+        def __init__(self, providers: list[str] | None = None) -> None:
+            self.closed = False
+            self.session = _FakeInnerOrtSession(
+                providers or ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            )
 
         def close(self) -> None:
             self.closed = True
@@ -554,6 +628,7 @@ def test_rapidocr_v6_missing_weights_and_engine_preset(
         assert params["Rec.model_path"] == str(rec_path)
         assert params["Det.limit_side_len"] == 736
         assert params["Det.limit_type"] == "min"
+        assert params["Global.use_preprocess_img"] is False
         assert params["Global.use_vertical_padding"] is False
         assert params["Global.min_height"] == 0
         assert params["Global.width_height_ratio"] == -1
@@ -562,9 +637,7 @@ def test_rapidocr_v6_missing_weights_and_engine_preset(
             params["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"]
             == "kSameAsRequested"
         )
-        assert engine.providers == (
-            ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}),
-        )
+        assert not hasattr(engine, "_providers")
 
         dets = engine.detect_frame(rgb_img)
         assert captured["input_shape"] == (736, 1472, 3)
@@ -581,6 +654,86 @@ def test_rapidocr_v6_missing_weights_and_engine_preset(
     with pytest.raises(OcrError) as closed_err:
         engine.detect_frame(rgb_img)
     assert closed_err.value.code == OcrErrorCode.SESSION_CLOSED
+
+
+def test_rapidocr_v6_rejects_silent_cpu_fallback_and_closes_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    det_path = tmp_path / "ppocrv6_det.onnx"
+    rec_path = tmp_path / "ppocrv6_rec.onnx"
+    det_path.write_bytes(b"det-v6")
+    rec_path.write_bytes(b"rec-v6")
+
+    created: dict[str, Any] = {}
+
+    class _FakeOrtSession:
+        def __init__(self, providers: list[str]) -> None:
+            self._providers = providers
+            self.closed = False
+
+        def get_providers(self) -> list[str]:
+            return list(self._providers)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeWrapper:
+        def __init__(self, providers: list[str]) -> None:
+            self.closed = False
+            self.session = _FakeOrtSession(providers)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _LazyFallbackRapidOCR:
+        def __init__(self, params: dict[str, Any]) -> None:
+            self.text_det: Any = None
+            self.text_rec: Any = None
+
+        def _load_det_model(self) -> Any:
+            det = types.SimpleNamespace(session=_FakeWrapper(["CUDAExecutionProvider"]))
+            self.text_det = det
+            created["det"] = det.session
+            return det
+
+        def _load_rec_model(self) -> Any:
+            # Simula fallback silencioso apenas na sessão rec.
+            rec = types.SimpleNamespace(session=_FakeWrapper(["CPUExecutionProvider"]))
+            self.text_rec = rec
+            created["rec"] = rec.session
+            return rec
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]  # type: ignore[attr-defined]
+    fake_rapidocr = types.ModuleType("rapidocr")
+    fake_rapidocr.RapidOCR = _LazyFallbackRapidOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "rapidocr", fake_rapidocr)
+
+    with pytest.raises(OcrError) as exc_info:
+        RapidOcrV6Engine(
+            OcrV6Config(
+                det_model_path=det_path,
+                rec_model_path=rec_path,
+                use_cuda=True,
+                allow_cpu_fallback=False,
+            )
+        )
+    assert exc_info.value.code == OcrErrorCode.BACKEND_UNAVAILABLE
+    assert created["det"].closed is True
+    assert created["rec"].closed is True
+
+    # Em modo allow_cpu_fallback=True, não levanta erro.
+    with RapidOcrV6Engine(
+        OcrV6Config(
+            det_model_path=det_path,
+            rec_model_path=rec_path,
+            use_cuda=True,
+            allow_cpu_fallback=True,
+        )
+    ) as fallback_engine:
+        assert not fallback_engine.is_closed
 
 
 # ---------------------------------------------------------------------------
@@ -801,7 +954,7 @@ def test_pipeline_releases_vram_on_vision_and_ocr_exceptions(
     assert ocr_opened is False
     assert events == ["vision.encode", "vision.close", "release_vram"]
 
-    # 2. Exceção durante RapidOCR fecha sessão OCR e liberta VRAM.
+    # 2. Falha no item durante RapidOCR isola o erro no item e ainda fecha sessão OCR e liberta VRAM.
     events.clear()
 
     class _OkVision:
@@ -820,10 +973,125 @@ def test_pipeline_releases_vram_on_vision_and_ocr_exceptions(
             events.append("ocr.close")
 
     pipe_fail_ocr = MicroBatchPipeline(vision_factory=_OkVision, ocr_factory=_FailingOcr)
-    with pytest.raises(PipelineError) as ocr_exc:
-        pipe_fail_ocr.process_micro_batch([item])
-    assert ocr_exc.value.code == PipelineErrorCode.STAGE_FAILED
+    ocr_res = pipe_fail_ocr.process_micro_batch([item])
+    assert ocr_res.error_count == 1
+    assert ocr_res.items[0].status == "error"
+    assert ocr_res.items[0].ai_status == "error"
+    assert ocr_res.items[0].error_reason == "Falha OCR simulada"
     assert events == ["vision.close", "release_vram", "ocr.detect", "ocr.close", "release_vram"]
+
+    # 3. Exceção ao nível da fase OCR (ex.: callback on_progress) fecha sessão OCR e liberta VRAM.
+    events.clear()
+
+    def _boom_on_ocr_progress(ev: PipelineProgressEvent) -> None:
+        if ev.stage == "ocr":
+            raise RuntimeError("Callback OCR falhou")
+
+    with pytest.raises(PipelineError) as ocr_stage_exc:
+        pipe_fail_ocr.process_micro_batch([item], on_progress=_boom_on_ocr_progress)
+    assert ocr_stage_exc.value.code == PipelineErrorCode.STAGE_FAILED
+    assert events == ["vision.close", "release_vram", "ocr.close", "release_vram"]
+
+
+def test_pipeline_isolates_item_errors_in_phase2_siglip_and_phase3_ocr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_a = DecodedFrame(timestamp_ms=0, rgb=_make_sharp_rgb(seed=1), width=72, height=64)
+    good_b = DecodedFrame(timestamp_ms=0, rgb=_make_sharp_rgb(seed=2), width=72, height=64)
+    # Marca o item que vai falhar na Fase 3 através do valor de píxel [0, 0, 0] == 77.
+    ocr_fail_rgb = _make_sharp_rgb(seed=3)
+    ocr_fail_rgb[0, 0, 0] = 77
+    ocr_fail_frame = DecodedFrame(timestamp_ms=0, rgb=ocr_fail_rgb, width=72, height=64)
+    # Fotograma inválido (shape 2D) para falhar na preparação da Fase 2.
+    bad_prep_frame = DecodedFrame(
+        timestamp_ms=0,
+        rgb=np.zeros((32, 32), dtype=np.uint8),
+        width=32,
+        height=32,
+    )
+    # Timestamp negativo força erro na deduplicação da Fase 2.
+    bad_dedup_frame = DecodedFrame(
+        timestamp_ms=-5,
+        rgb=_make_sharp_rgb(seed=4),
+        width=72,
+        height=64,
+    )
+
+    def _fake_decode_image(path: Path) -> DecodedFrame:
+        mapping = {
+            "ok_1.jpg": good_a,
+            "bad_prep.jpg": bad_prep_frame,
+            "bad_dedup.jpg": bad_dedup_frame,
+            "bad_ocr.jpg": ocr_fail_frame,
+            "ok_2.jpg": good_b,
+        }
+        return mapping[path.name]
+
+    def _passthrough_prefilter(
+        frames: Any,
+        *,
+        config: Any = None,
+        is_single_image: bool = False,
+    ) -> Any:
+        scored = tuple(
+            types.SimpleNamespace(frame=f, laplacian_var=100.0, dhash64=123) for f in frames
+        )
+        return types.SimpleNamespace(kept_frames=scored, primary_dhash64=123)
+
+    monkeypatch.setattr(pipeline_mod, "decode_image_in_ram", _fake_decode_image)
+    monkeypatch.setattr(pipeline_mod, "prefilter_frames", _passthrough_prefilter)
+
+    class _StubVision:
+        def encode_frames(self, frames_rgb: Any) -> np.ndarray:
+            return np.stack([_basis_vector(i) for i in range(len(frames_rgb))], axis=0)
+
+        def close(self) -> None:
+            pass
+
+    class _SelectiveFailOcr:
+        def detect_frame(self, frame_rgb: np.ndarray) -> list[RawOcrDetection]:
+            if int(frame_rgb[0, 0, 0]) == 77:
+                raise RuntimeError("OCR falhou apenas neste ficheiro")
+            return [RawOcrDetection("Aveiro", 0.94, _rect_box(0, 0, 60, 20))]
+
+        def close(self) -> None:
+            pass
+
+    items = [
+        PipelineItemInput(media_id=1, abs_path=Path("ok_1.jpg"), media_type="image"),
+        PipelineItemInput(media_id=2, abs_path=Path("bad_prep.jpg"), media_type="image"),
+        PipelineItemInput(media_id=3, abs_path=Path("bad_dedup.jpg"), media_type="image"),
+        PipelineItemInput(media_id=4, abs_path=Path("bad_ocr.jpg"), media_type="image"),
+        PipelineItemInput(media_id=5, abs_path=Path("ok_2.jpg"), media_type="image"),
+    ]
+
+    res = MicroBatchPipeline(
+        vision_factory=_StubVision,
+        ocr_factory=_SelectiveFailOcr,
+    ).process_micro_batch(items)
+
+    assert res.processed_count == 2
+    assert res.error_count == 3
+    by_id = {it.media_id: it for it in res.items}
+
+    for ok_id in (1, 5):
+        assert by_id[ok_id].status == "ok"
+        assert by_id[ok_id].ai_status == "ocr_done"
+        assert by_id[ok_id].error_reason is None
+        assert len(by_id[ok_id].frames) == 1
+        assert by_id[ok_id].ocr_text == "Aveiro"
+
+    for bad_phase2_id in (2, 3):
+        assert by_id[bad_phase2_id].status == "error"
+        assert by_id[bad_phase2_id].ai_status == "error"
+        assert by_id[bad_phase2_id].error_reason
+        assert by_id[bad_phase2_id].frames == ()
+        assert by_id[bad_phase2_id].ocr_text is None
+
+    assert by_id[4].status == "error"
+    assert by_id[4].ai_status == "error"
+    assert by_id[4].error_reason == "OCR falhou apenas neste ficheiro"
+    assert by_id[4].ocr_text is None
 
 
 def test_pipeline_long_videos_skipped_without_instantiating_gpu_models(

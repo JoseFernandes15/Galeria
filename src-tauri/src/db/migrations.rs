@@ -1,11 +1,11 @@
-//! Esquema SQLite v1, índice FTS5 e executor idempotente de migrações.
+//! Esquema SQLite (v1/v2), índice FTS5 e executor idempotente de migrações.
 
 use rusqlite::{Connection, params};
 
 use crate::db::models::{DbError, DbErrorCode, DbResult};
 use crate::db::unix_timestamp_ms;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 struct Migration {
     version: i64,
@@ -155,11 +155,22 @@ BEGIN
 END;
 "#;
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_schema_v1",
-    sql: MIGRATION_V1_SQL,
-}];
+const MIGRATION_V2_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_media_person_manual_person_id ON media_person_manual(person_id);
+"#;
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema_v1",
+        sql: MIGRATION_V1_SQL,
+    },
+    Migration {
+        version: 2,
+        name: "index_media_person_manual_person_id",
+        sql: MIGRATION_V2_SQL,
+    },
+];
 
 pub fn schema_version(conn: &Connection) -> DbResult<i64> {
     let exists: bool = conn.query_row(
@@ -328,7 +339,7 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", params![], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, MIGRATIONS.len() as i64);
 
         conn.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (99, 'future', 0)",
@@ -634,6 +645,7 @@ mod tests {
             "idx_media_tags_tag_id",
             "idx_face_detections_media_id",
             "idx_face_detections_person_id",
+            "idx_media_person_manual_person_id",
         ];
         for name in expected {
             let exists: bool = conn
@@ -645,5 +657,73 @@ mod tests {
                 .unwrap();
             assert!(exists, "índice em falta: {name}");
         }
+    }
+
+    #[test]
+    fn migration_v1_to_v2_adds_manual_person_index_idempotently() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (1, 'initial_schema_v1', 0)",
+            params![],
+        )
+        .unwrap();
+
+        let root_id = insert_root(&conn, "vol-1", "C:\\Media", "Media");
+        let media_id = insert_media(&conn, root_id, "foto.jpg", "image");
+        conn.execute("INSERT INTO persons (name, state) VALUES ('Ana', 'named')", params![])
+            .unwrap();
+        let person_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_person_manual (media_id, person_id) VALUES (?1, ?2)",
+            params![media_id, person_id],
+        )
+        .unwrap();
+
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+        let manual_idx_before: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_media_person_manual_person_id')",
+                params![],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!manual_idx_before);
+
+        assert_eq!(run_migrations(&mut conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 2);
+
+        let manual_idx_after: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_media_person_manual_person_id')",
+                params![],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let face_idx_after: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_face_detections_person_id')",
+                params![],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(manual_idx_after);
+        assert!(face_idx_after);
+
+        // Dados existentes preservados e segunda execução continua idempotente.
+        let manual_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media_person_manual", params![], |r| r.get(0))
+            .unwrap();
+        assert_eq!(manual_rows, 1);
+        assert_eq!(run_migrations(&mut conn).unwrap(), 2);
     }
 }

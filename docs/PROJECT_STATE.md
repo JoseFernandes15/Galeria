@@ -7,7 +7,7 @@
   - Base: Node `22 LTS` (referência original do projeto), Vite `^8.0.16`, TypeScript `~6.0.3`.
   - Dependências: `react` `^19.1.0`, `react-dom` `^19.1.0`, `@tanstack/react-virtual` `^3.15.4`, `@tauri-apps/api` `^2`.
   - DevDependencies: `@tailwindcss/vite` `^4.3.5`, `tailwindcss` `^4.3.5`, `@tauri-apps/cli` `^2`, `@vitejs/plugin-react` `^6.0.2`, `@testing-library/react` `^16.3.3`, `@types/react` `^19.1.8`, `@types/react-dom` `^19.1.6`, `jsdom` `^31.3.0`, `vitest` `^5.1.2`.
-  - Scripts: `dev` (`vite`), `build` (`tsc && vite build`), `preview` (`vite preview`), `tauri` (`tauri`), `typecheck` (`tsc --noEmit`), `test` (`vitest run`).
+  - Scripts: `dev` (`vite`), `build` (`tsc && vite build`), `preview` (`vite preview`), `tauri` (`tauri`), `typecheck` (`tsc --noEmit`), `test` (`vitest run --passWithNoTests` — temporário até à Parte 13).
 - **Núcleo desktop (`src-tauri/Cargo.toml` — `Galeria` `0.1.0`, lib `galeria_lib`, Rust edition `2024`):**
   - Base: Rust `1.85+` (referência original), `libmpv` API `2.x` (`src-tauri/bin/libmpv-2.dll`), `ffmpeg.exe` e `ffprobe.exe` em `src-tauri/bin/`.
   - Build-dependencies: `tauri-build` `2`.
@@ -17,7 +17,7 @@
 - **Worker IA (`worker/pyproject.toml` — `worker` `0.1.0`, `requires-python = ">=3.12"`):**
   - Gestor / build: `uv`, `uv_build>=0.14.0,<0.15.0`, script `worker = "worker:main"`.
   - Índice CUDA: `pytorch-cu128` (`https://download.pytorch.org/whl/cu128`, explícito para `torch`); `exclude-dependencies = ["onnxruntime"]`.
-  - Dependências: `torch>=2.11.0`, `onnxruntime-gpu>=1.21.0,<1.27`, `insightface>=2.2`, `rapidocr>=3.10.1`, `hdbscan>=0.8.44`, `shazamio>=0.9.0`, `shazamio-core>=2.0.0`.
+  - Dependências: `hdbscan>=0.8.44`, `insightface>=2.2`, `numpy>=2.0`, `onnxruntime-gpu>=1.21.0,<1.27`, `pillow>=11.0`, `rapidocr>=3.10.1`, `shazamio>=0.9.0`, `shazamio-core>=2.0.0`, `torch>=2.11.0`.
   - Dev (`dependency-groups.dev`): `pytest>=9.2.0`.
 - **Modelos IA (planeados):** `google/siglip2-so400m-patch14-384` (imagem `fp16` GPU; texto ONNX `INT8` CPU Rust), `InsightFace antelopev2`, `RapidOCR PP-OCRv6 medium` (pesos e preset v6), `YAMNet` ONNX (CPU).
 - **Nota:** Versões resolvidas exatas encontram-se bloqueadas em `package-lock.json`, `src-tauri/Cargo.lock` e `worker/uv.lock` (não inspecionados nesta atualização).
@@ -45,7 +45,7 @@
   - `capabilities/` — `default.json`
   - `gen/schemas/` — `acl-manifests.json`, `capabilities.json`, `desktop-schema.json`, `windows-schema.json`
   - `icons/` (ícones da aplicação)
-  - `src/` — `lib.rs`, `main.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `fs/hasher.rs`, `fs/mod.rs`, `fs/reconcile.rs`, `fs/scanner.rs`, `fs/volume.rs`, `media/delete.rs`, `media/export.rs`, `media/mod.rs`, `media/thumbs.rs`, `player/mod.rs`, `player/poc.rs`, `search/fts.rs`, `search/mod.rs`, `search/query.rs`, `search/siglip_text.rs`, `search/vector.rs`, `worker/health.rs`, `worker/manager.rs`, `worker/mod.rs`, `worker/protocol.rs`
+  - `src/` — `lib.rs`, `main.rs`, `subprocess.rs`, `db/backup.rs`, `db/migrations.rs`, `db/mod.rs`, `db/models.rs`, `fs/hasher.rs`, `fs/mod.rs`, `fs/reconcile.rs`, `fs/scanner.rs`, `fs/volume.rs`, `media/delete.rs`, `media/export.rs`, `media/mod.rs`, `media/thumbs.rs`, `player/mod.rs`, `player/poc.rs`, `search/fts.rs`, `search/mod.rs`, `search/query.rs`, `search/siglip_text.rs`, `search/vector.rs`, `worker/health.rs`, `worker/manager.rs`, `worker/mod.rs`, `worker/protocol.rs`
   - `target/`
 - `worker/`
   - `.python-version`, `pyproject.toml`, `uv.lock`
@@ -125,6 +125,22 @@
   - `worker/src/worker/__init__.py`: re-exporta `siglip_vision`, `ocr`, `pipeline` e todos os símbolos públicos da Parte 7 em `__all__`, preservando intactos os exports da Parte 6 e `main()`.
   - `worker/tests/test_vision_ocr.py`: testes unitários determinísticos (mocks e arrays NumPy sintéticos, sem downloads nem pesos em disco) cobrindo SigLIP 2, funil nível 2, RapidOCR PP-OCRv6 + filtros, ordenação estrita de fases/VRAM (incluindo exceções), vídeos `>= 15 min`, isolamento de erros por ficheiro, pausa em fronteira de micro-lote e conformidade exata de serialização IPC.
   - Validado no terminal local com `uv --directory worker run pytest tests/test_vision_ocr.py && uv --directory worker run pytest`, `cargo test --manifest-path src-tauri/Cargo.toml worker::protocol`, verificação CUDA no `.venv` (`CUDAExecutionProvider` e `torch` CUDA na RTX 5060) e inspeção direta do `config.yaml` do `rapidocr 3.10.1` (smoke test GPU real adiado até existirem pesos `.onnx` locais em disco).
+- **Correções da auditoria técnica (pós-Parte 7 / pré-Parte 8):**
+  - **Scanner (`src-tauri/src/fs/scanner.rs`):** `filter_missing_candidates` devolve coleção vazia sempre que `root_dir_had_entry_error` é `true` (protegendo também ficheiros em subpastas); falhas de `symlink_metadata` em subpastas adicionam `format!("{}/", rel_path_key(&rel_dir))` a `failed_dir_prefixes` sempre que `normalize_rel_path` tem sucesso.
+  - **Base de dados e filtro de pessoas (`src-tauri/src/db/migrations.rs`, `src-tauri/src/search/fts.rs`, `src-tauri/src/search/mod.rs`):** migração SQLite idempotente v2 (`CURRENT_SCHEMA_VERSION = 2`) adiciona `idx_media_person_manual_person_id` em `media_person_manual(person_id)` (confirmando `idx_face_detections_person_id` já existente na v1); `append_person_and_tag_filters` reescrito com `m.id IN (SELECT media_id FROM face_detections WHERE person_id = ? AND is_false_positive = 0 UNION SELECT media_id FROM media_person_manual WHERE person_id = ?)` preservando lógica `AND` estrita; removidos `FtsMatch` e `search_fts` duplicados, migrando testes para `execute_search`.
+  - **Pesquisa Visual IA (`src-tauri/src/search/query.rs`, `src-tauri/src/search/mod.rs`):** removida a constante morta `DEFAULT_VECTOR_CANDIDATES`; cálculo de `allowed_keys`, pesquisa vetorial USearch e leitura final em blocos de `SQLITE_IN_CHUNK_SIZE` decorrem sob a mesma ligação `Database::with_conn`, evitando reaplicar `append_person_and_tag_filters` no passo final.
+  - **Runner partilhado de subprocessos (`src-tauri/src/subprocess.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/media/thumbs.rs`, `src-tauri/src/worker/health.rs`):** extraído o helper interno `subprocess::run_hidden_subprocess` (`CREATE_NO_WINDOW`, `WindowsJobObject`, timeout, kill garantido e threads de leitura limitada com drenagem sem deadlock); adotado em `thumbs.rs` (`MAX_MEDIA_STDOUT_BYTES = 8 MiB`, `MAX_MEDIA_STDERR_BYTES = 256 KiB`) e `health.rs` (`MAX_NDJSON_LINE_BYTES` / `256 KiB`).
+  - **Protocolo de miniaturas e constantes partilhadas (`src-tauri/src/lib.rs`, `src-tauri/src/db/mod.rs`, `src-tauri/src/media/delete.rs`, `src-tauri/src/search/query.rs`):** `std::fs::create_dir_all(&root)` antes de `canonicalize` no `OnceLock` de `galeria-thumb://` (evita guardar `None` permanente numa instalação limpa); `SQLITE_IN_CHUNK_SIZE = 500` unificada em `crate::db` e reutilização de `crate::fs::PARTIAL_FULL_THRESHOLD_BYTES as i64` em `delete.rs`.
+  - **Worker Python (`worker/src/worker/pipeline.py`, `decode.py`, `siglip_vision.py`, `ocr.py`, `pyproject.toml`, `uv.lock`):**
+    - Isolamento de erros por item nas Fases 2 (preparação/deduplicação SigLIP) e 3 (OCR) marcando apenas o item afetado com `status = "error"`, `ai_status = "error"` e `error_reason = str(exc)`.
+    - `probe_video_info` solicita `stream=codec_type,codec_name,width,height,duration` ativando o fallback `stream.get("duration")` para `.mkv`, `.webm` e `.ts` sem `format.duration`.
+    - Bloqueio de fallback silencioso para CPU em modo GPU-only (`BACKEND_UNAVAILABLE`) após `InferenceSession` no `SiglipVisionEncoder` e em todas as sessões ONNX internas do `RapidOcrV6Engine` (com fecho de recursos e remoção do atributo morto `self._providers`).
+    - `"Global.use_preprocess_img": False` adicionado aos parâmetros do `RapidOCR` para preservar integralmente o redimensionamento de `736 px` no lado menor aplicado por `resize_for_ocr_v6`.
+    - **SigLIP 2 imagem exclusivamente ONNX (`onnxruntime-gpu`):** removidos `_load_torch`, `_run_torch_subbatch` e quaisquer ramificações PyTorch/HuggingFace em `siglip_vision.py`; `transformers` mantido fora de `worker/pyproject.toml`.
+    - `numpy` e `pillow` declarados explicitamente em `worker/pyproject.toml` (mantendo `exclude-dependencies = ["onnxruntime"]`) e `worker/uv.lock` sincronizado.
+  - **Lembretes obrigatórios para partes futuras:**
+    - **Parte 12:** remover `poc_load_video` (e a PoC temporária) ao substituir pelo leitor definitivo, preservando a fronteira de segurança estrita exclusivamente por `media_id`.
+    - **Parte 13:** remover `--passWithNoTests` do script `"test"` em `package.json` assim que os primeiros testes Vitest do frontend forem introduzidos.
 
 ## 5. Próxima parte a executar
 

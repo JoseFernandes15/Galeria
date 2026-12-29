@@ -3,6 +3,7 @@ pub mod fs;
 pub mod media;
 mod player;
 pub mod search;
+pub(crate) mod subprocess;
 pub mod worker;
 
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ pub fn run() {
                 .get_or_init(|| {
                     let app_data_dir = ctx.app_handle().path().app_data_dir().ok();
                     let root = media::thumbs::resolve_default_thumbs_dir(app_data_dir);
+                    let _ = std::fs::create_dir_all(&root);
                     let canon = std::fs::canonicalize(&root).ok();
                     (root, canon)
                 })

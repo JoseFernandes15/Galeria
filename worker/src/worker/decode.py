@@ -324,7 +324,7 @@ def probe_video_info(
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,codec_name,width,height",
+        "format=duration:stream=codec_type,codec_name,width,height,duration",
         "-of",
         "json",
         str(media_path),
