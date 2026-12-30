@@ -31,6 +31,13 @@ from .decode import (
     decode_video_frames_in_ram,
 )
 from .faces import FaceDetector, FilteredFaceDetection
+from .music import (
+    YAMNET_MIN_MUSIC_PROB,
+    MusicClassifier,
+    MusicStatus,
+    SignatureEncoder,
+    analyze_local_audio_for_music,
+)
 from .ocr import (
     OCR_MIN_ALNUM_CHARS,
     OCR_MIN_BOX_HEIGHT_PX,
@@ -173,7 +180,7 @@ class PipelineOptions:
     extract_audio: bool = False
     decode_config: DecodeConfig = field(default_factory=DecodeConfig)
     prefilter_config: PrefilterConfig = field(default_factory=PrefilterConfig)
-    audio_config: AudioExtractConfig = field(default_factory=AudioExtractConfig)
+    audio_config: AudioExtractConfig | None = field(default_factory=AudioExtractConfig)
     max_cosine_similarity: float = SIGLIP_MAX_COSINE_SIMILARITY
     max_vectors_per_video: int = SIGLIP_MAX_VECTORS_PER_VIDEO
     min_ocr_confidence: float = OCR_MIN_CONFIDENCE
@@ -182,6 +189,8 @@ class PipelineOptions:
     run_faces: bool = False
     existing_centroids: tuple[ExistingPersonCentroid, ...] = ()
     clustering_config: ClusteringConfig = field(default_factory=ClusteringConfig)
+    run_music_signature: bool = False
+    min_music_prob: float = YAMNET_MIN_MUSIC_PROB
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +238,7 @@ class PipelineItemResult:
     ocr_text: str | None
     audio_excerpt: AudioExcerptResult | None = None
     faces: tuple[FaceAssignment, ...] = ()
+    music_signature_hex: str | None = None
 
     def to_ipc_dict(self) -> dict[str, object]:
         return {
@@ -241,7 +251,7 @@ class PipelineItemResult:
             "faces": [face.to_ipc_dict() for face in self.faces],
             "ocr_text": self.ocr_text,
             "music_status": self.music_status,
-            "music_signature_hex": None,
+            "music_signature_hex": self.music_signature_hex,
         }
 
 
@@ -293,6 +303,8 @@ class _WorkingItem:
     faces: tuple[FaceAssignment, ...] = ()
     ocr_text: str | None = None
     audio_excerpt: AudioExcerptResult | None = None
+    music_signature_hex: str | None = None
+    resolved_duration_ms: int | None = None
 
 
 def clamp_micro_batch_size(batch_size: int) -> int:
@@ -445,6 +457,29 @@ def _validate_pipeline_options(options: PipelineOptions) -> None:
             code=PipelineErrorCode.INVALID_BATCH_CONFIG,
             message=f"clustering_config inválido: {options.clustering_config!r}.",
         )
+    if options.audio_config is not None and not isinstance(
+        options.audio_config, AudioExtractConfig
+    ):
+        raise PipelineError(
+            code=PipelineErrorCode.INVALID_BATCH_CONFIG,
+            message=f"audio_config inválido: {options.audio_config!r}.",
+        )
+    if not isinstance(options.run_music_signature, bool):
+        raise PipelineError(
+            code=PipelineErrorCode.INVALID_BATCH_CONFIG,
+            message=f"run_music_signature deve ser bool, obtido {options.run_music_signature!r}.",
+        )
+    if (
+        isinstance(options.min_music_prob, bool)
+        or not isinstance(options.min_music_prob, (int, float))
+        or not math.isfinite(float(options.min_music_prob))
+        or float(options.min_music_prob) < 0.0
+        or float(options.min_music_prob) > 1.0
+    ):
+        raise PipelineError(
+            code=PipelineErrorCode.INVALID_BATCH_CONFIG,
+            message=f"min_music_prob inválido: {options.min_music_prob!r}.",
+        )
     try:
         validate_centroids(options.existing_centroids)
     except ClusteringError as exc:
@@ -462,12 +497,16 @@ class MicroBatchPipeline:
         vision_factory: Callable[[], VisionEmbedder] | None = None,
         face_detector_factory: Callable[[], FaceDetector] | None = None,
         ocr_factory: Callable[[], OcrEngine] | None = None,
+        music_classifier_factory: Callable[[], MusicClassifier] | None = None,
+        signature_encoder_factory: Callable[[], SignatureEncoder] | None = None,
         options: PipelineOptions = PipelineOptions(),
     ) -> None:
         _validate_pipeline_options(options)
         self._vision_factory = vision_factory
         self._face_detector_factory = face_detector_factory
         self._ocr_factory = ocr_factory
+        self._music_classifier_factory = music_classifier_factory
+        self._signature_encoder_factory = signature_encoder_factory
         self._options = options
 
     @property
@@ -505,17 +544,20 @@ class MicroBatchPipeline:
             current_media_id: int | None = None,
         ) -> None:
             if on_progress is not None:
+                vram_mb = None if stage == "audio_signature" else get_vram_allocated_mb()
                 on_progress(
                     PipelineProgressEvent(
                         stage=stage,
                         completed_items=completed,
                         total_items=total_items,
-                        vram_allocated_mb=get_vram_allocated_mb(),
+                        vram_allocated_mb=vram_mb,
                         batch_index=batch_index,
                         total_batches=total_batches,
                         current_media_id=current_media_id,
                     )
                 )
+
+        audio_cfg = self._options.audio_config or AudioExtractConfig()
 
         try:
             # Fase 1: descodificação + pré-filtro (+ extração de áudio opcional) em RAM.
@@ -586,6 +628,8 @@ class MicroBatchPipeline:
                         work.error_reason = str(exc)
                         work.frames_in_ram.clear()
 
+                work.resolved_duration_ms = resolved_duration_ms
+
                 if (
                     work.status == "ok"
                     and not work.skipped_long_video
@@ -597,7 +641,7 @@ class MicroBatchPipeline:
                         audio_result = extract_audio_excerpt_in_ram(
                             item.abs_path,
                             duration_ms=resolved_duration_ms,
-                            config=self._options.audio_config,
+                            config=audio_cfg,
                         )
                         work.audio_excerpt = audio_result
                         if audio_result.status == "skipped_long_video":
@@ -884,6 +928,107 @@ class MicroBatchPipeline:
                     vram_releases.append(release_vram([ocr_engine]))
                     del ocr_engine
 
+            # Liberta fotogramas RGB da RAM antes da fase CPU local de áudio/música.
+            for work in working_items:
+                work.frames_in_ram.clear()
+
+            # Fase 5: pré-filtro musical YAMNet em CPU + assinatura offline shazamio-core em RAM
+            # (sempre após libertação de VRAM das fases GPU anteriores).
+            music_eligible = [
+                work
+                for work in working_items
+                if work.item.media_type == "video"
+                and not work.skipped_long_video
+                and work.item.run_music_signature
+                and work.music_status != MusicStatus.FAILED_RETRYABLE.value
+            ]
+            if self._options.run_music_signature and music_eligible:
+                if self._music_classifier_factory is None:
+                    raise PipelineError(
+                        code=PipelineErrorCode.MODEL_LOAD_FAILED,
+                        message=(
+                            "music_classifier_factory não configurada com run_music_signature=True."
+                        ),
+                    )
+                if self._signature_encoder_factory is None:
+                    raise PipelineError(
+                        code=PipelineErrorCode.MODEL_LOAD_FAILED,
+                        message=(
+                            "signature_encoder_factory não configurada com run_music_signature=True."
+                        ),
+                    )
+
+                music_classifier: MusicClassifier | None = None
+                signature_encoder: SignatureEncoder | None = None
+                try:
+                    music_classifier = self._music_classifier_factory()
+                    signature_encoder = self._signature_encoder_factory()
+                except Exception as exc:
+                    if music_classifier is not None:
+                        try:
+                            music_classifier.close()
+                        except Exception:
+                            pass
+                    if isinstance(exc, PipelineError):
+                        raise
+                    raise PipelineError(
+                        code=PipelineErrorCode.MODEL_LOAD_FAILED,
+                        message="Falha ao instanciar classificador YAMNet CPU ou codificador de assinatura.",
+                        detail=str(exc),
+                    ) from exc
+
+                try:
+                    _emit("audio_signature", 0, music_eligible[0].item.media_id)
+                    for completed_music, work in enumerate(music_eligible, start=1):
+                        try:
+                            excerpt = work.audio_excerpt
+                            if excerpt is None:
+                                excerpt = extract_audio_excerpt_in_ram(
+                                    work.item.abs_path,
+                                    duration_ms=work.resolved_duration_ms,
+                                    config=audio_cfg,
+                                )
+                                work.audio_excerpt = excerpt
+
+                            if excerpt.status == "skipped_long_video":
+                                work.skipped_long_video = True
+                                work.ai_status = "skipped_long_video"
+                                work.music_status = MusicStatus.NO_AUDIO.value
+                                work.music_signature_hex = None
+                            else:
+                                analysis = analyze_local_audio_for_music(
+                                    excerpt,
+                                    music_classifier,
+                                    signature_encoder,
+                                    min_music_prob=self._options.min_music_prob,
+                                )
+                                work.music_status = analysis.music_status.value
+                                work.music_signature_hex = analysis.music_signature_hex
+                        except Exception as exc:
+                            work.music_status = MusicStatus.FAILED_RETRYABLE.value
+                            work.music_signature_hex = None
+                            if work.error_reason is None:
+                                work.error_reason = str(exc)
+                            else:
+                                work.error_reason = f"{work.error_reason}; music: {exc}"
+                            if not work.item.run_ai:
+                                work.status = "error"
+                        _emit("audio_signature", completed_music, work.item.media_id)
+                finally:
+                    try:
+                        music_classifier.close()
+                    except Exception:
+                        pass
+                    sig_close = getattr(signature_encoder, "close", None)
+                    if callable(sig_close):
+                        try:
+                            sig_close()
+                        except Exception:
+                            pass
+                    del music_classifier
+                    del signature_encoder
+                    gc.collect()
+
             item_results = tuple(
                 PipelineItemResult(
                     media_id=work.item.media_id,
@@ -897,6 +1042,7 @@ class MicroBatchPipeline:
                     ocr_text=work.ocr_text,
                     audio_excerpt=work.audio_excerpt,
                     faces=work.faces,
+                    music_signature_hex=work.music_signature_hex,
                 )
                 for work in working_items
             )
