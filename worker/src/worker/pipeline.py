@@ -13,6 +13,15 @@ from typing import Literal
 import numpy as np
 
 from .audio import AudioExcerptResult, AudioExtractConfig, extract_audio_excerpt_in_ram
+from .clustering import (
+    ClusteringConfig,
+    ClusteringError,
+    ExistingPersonCentroid,
+    FaceAssignment,
+    NewPersonCluster,
+    assign_and_cluster_faces,
+    validate_centroids,
+)
 from .decode import (
     LONG_VIDEO_THRESHOLD_MS,
     DecodeConfig,
@@ -21,6 +30,7 @@ from .decode import (
     decode_image_in_ram,
     decode_video_frames_in_ram,
 )
+from .faces import FaceDetector, FilteredFaceDetection
 from .ocr import (
     OCR_MIN_ALNUM_CHARS,
     OCR_MIN_BOX_HEIGHT_PX,
@@ -169,6 +179,9 @@ class PipelineOptions:
     min_ocr_confidence: float = OCR_MIN_CONFIDENCE
     min_ocr_box_height_px: int = OCR_MIN_BOX_HEIGHT_PX
     min_ocr_alnum_chars: int = OCR_MIN_ALNUM_CHARS
+    run_faces: bool = False
+    existing_centroids: tuple[ExistingPersonCentroid, ...] = ()
+    clustering_config: ClusteringConfig = field(default_factory=ClusteringConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +228,7 @@ class PipelineItemResult:
     frames: tuple[EmbeddedFrame, ...]
     ocr_text: str | None
     audio_excerpt: AudioExcerptResult | None = None
+    faces: tuple[FaceAssignment, ...] = ()
 
     def to_ipc_dict(self) -> dict[str, object]:
         return {
@@ -224,7 +238,7 @@ class PipelineItemResult:
             "dhash64": self.dhash64,
             "ai_status": self.ai_status,
             "frames": [frame.to_ipc_dict() for frame in self.frames],
-            "faces": [],
+            "faces": [face.to_ipc_dict() for face in self.faces],
             "ocr_text": self.ocr_text,
             "music_status": self.music_status,
             "music_signature_hex": None,
@@ -240,11 +254,12 @@ class MicroBatchResult:
     processed_count: int
     error_count: int
     skipped_long_video_count: int
+    new_clusters: tuple[NewPersonCluster, ...] = ()
 
     def to_ipc_payload(self) -> dict[str, object]:
         return {
             "items": [item.to_ipc_dict() for item in self.items],
-            "new_clusters": [],
+            "new_clusters": [cluster.to_ipc_dict() for cluster in self.new_clusters],
             "batch_duration_ms": int(self.batch_duration_ms),
         }
 
@@ -275,6 +290,7 @@ class _WorkingItem:
     dhash64: int | None = None
     frames_in_ram: list[DecodedFrame] = field(default_factory=list)
     embeddings: tuple[EmbeddedFrame, ...] = ()
+    faces: tuple[FaceAssignment, ...] = ()
     ocr_text: str | None = None
     audio_excerpt: AudioExcerptResult | None = None
 
@@ -419,6 +435,24 @@ def _validate_pipeline_options(options: PipelineOptions) -> None:
             code=PipelineErrorCode.INVALID_BATCH_CONFIG,
             message=f"min_ocr_alnum_chars inválido: {options.min_ocr_alnum_chars!r}.",
         )
+    if not isinstance(options.run_faces, bool):
+        raise PipelineError(
+            code=PipelineErrorCode.INVALID_BATCH_CONFIG,
+            message=f"run_faces deve ser bool, obtido {options.run_faces!r}.",
+        )
+    if not isinstance(options.clustering_config, ClusteringConfig):
+        raise PipelineError(
+            code=PipelineErrorCode.INVALID_BATCH_CONFIG,
+            message=f"clustering_config inválido: {options.clustering_config!r}.",
+        )
+    try:
+        validate_centroids(options.existing_centroids)
+    except ClusteringError as exc:
+        raise PipelineError(
+            code=PipelineErrorCode.INVALID_BATCH_CONFIG,
+            message="existing_centroids inválido em PipelineOptions.",
+            detail=str(exc),
+        ) from exc
 
 
 class MicroBatchPipeline:
@@ -426,11 +460,13 @@ class MicroBatchPipeline:
         self,
         *,
         vision_factory: Callable[[], VisionEmbedder] | None = None,
+        face_detector_factory: Callable[[], FaceDetector] | None = None,
         ocr_factory: Callable[[], OcrEngine] | None = None,
         options: PipelineOptions = PipelineOptions(),
     ) -> None:
         _validate_pipeline_options(options)
         self._vision_factory = vision_factory
+        self._face_detector_factory = face_detector_factory
         self._ocr_factory = ocr_factory
         self._options = options
 
@@ -692,7 +728,101 @@ class MicroBatchPipeline:
                     vram_releases.append(release_vram([vision_encoder]))
                     del vision_encoder
 
-            # Fase 3: RapidOCR PP-OCRv6 medium GPU (arranca só após libertação de VRAM da Fase 2).
+            # Fase 3: InsightFace antelopev2 GPU (arranca só após libertação de VRAM da Fase 2)
+            # seguido de atribuição incremental por centróide e clustering HDBSCAN em CPU.
+            new_clusters: tuple[NewPersonCluster, ...] = ()
+            faces_eligible = [
+                work
+                for work in working_items
+                if work.status == "ok"
+                and work.item.run_ai
+                and not work.skipped_long_video
+                and len(work.frames_in_ram) > 0
+            ]
+            if self._options.run_faces and faces_eligible:
+                if self._face_detector_factory is None:
+                    raise PipelineError(
+                        code=PipelineErrorCode.MODEL_LOAD_FAILED,
+                        message="face_detector_factory não configurada com run_faces=True.",
+                    )
+                try:
+                    face_detector = self._face_detector_factory()
+                except PipelineError:
+                    raise
+                except Exception as exc:
+                    raise PipelineError(
+                        code=PipelineErrorCode.MODEL_LOAD_FAILED,
+                        message="Falha ao instanciar detetor facial InsightFace antelopev2.",
+                        detail=str(exc),
+                    ) from exc
+
+                batch_face_detections: list[FilteredFaceDetection] = []
+                detection_owners: list[_WorkingItem] = []
+                succeeded_face_items: list[_WorkingItem] = []
+                try:
+                    _emit("faces", 0, faces_eligible[0].item.media_id)
+                    for completed_faces, work in enumerate(faces_eligible, start=1):
+                        try:
+                            frame_face_results = face_detector.detect_in_frames(
+                                work.frames_in_ram,
+                                media_id=work.item.media_id,
+                            )
+                            item_detections: list[FilteredFaceDetection] = []
+                            for frame_res in frame_face_results:
+                                item_detections.extend(frame_res.detections)
+                            batch_face_detections.extend(item_detections)
+                            detection_owners.extend([work] * len(item_detections))
+                            work.ai_status = "faces_done"
+                            succeeded_face_items.append(work)
+                        except Exception as exc:
+                            work.status = "error"
+                            work.ai_status = "error"
+                            work.error_reason = str(exc)
+                            work.faces = ()
+                        _emit("faces", completed_faces, work.item.media_id)
+                except PipelineError:
+                    raise
+                except Exception as exc:
+                    raise PipelineError(
+                        code=PipelineErrorCode.STAGE_FAILED,
+                        message="Erro durante a fase de deteção facial antelopev2.",
+                        detail=str(exc),
+                    ) from exc
+                finally:
+                    vram_releases.append(release_vram([face_detector]))
+                    del face_detector
+
+                if batch_face_detections:
+                    try:
+                        clustering_result = assign_and_cluster_faces(
+                            batch_face_detections,
+                            self._options.existing_centroids,
+                            config=self._options.clustering_config,
+                        )
+                    except Exception as exc:
+                        raise PipelineError(
+                            code=PipelineErrorCode.STAGE_FAILED,
+                            message="Erro durante atribuição/clustering facial em CPU.",
+                            detail=str(exc),
+                        ) from exc
+
+                    per_item_faces: dict[int, list[FaceAssignment]] = {
+                        id(work): [] for work in succeeded_face_items
+                    }
+                    for owner, assignment in zip(
+                        detection_owners,
+                        clustering_result.assignments,
+                        strict=True,
+                    ):
+                        if assignment.suppressed_ignored:
+                            continue
+                        per_item_faces[id(owner)].append(assignment)
+
+                    for work in succeeded_face_items:
+                        work.faces = tuple(per_item_faces[id(work)])
+                    new_clusters = clustering_result.new_clusters
+
+            # Fase 4: RapidOCR PP-OCRv6 medium GPU (arranca só após libertação de VRAM anterior).
             ocr_eligible = [
                 work
                 for work in working_items
@@ -766,6 +896,7 @@ class MicroBatchPipeline:
                     frames=work.embeddings,
                     ocr_text=work.ocr_text,
                     audio_excerpt=work.audio_excerpt,
+                    faces=work.faces,
                 )
                 for work in working_items
             )
@@ -787,6 +918,7 @@ class MicroBatchPipeline:
                 processed_count=processed_count,
                 error_count=error_count,
                 skipped_long_video_count=skipped_long_video_count,
+                new_clusters=new_clusters,
             )
         finally:
             for work in working_items:
