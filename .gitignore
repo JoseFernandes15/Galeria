@@ -32,3 +32,7 @@ src-tauri/bin/*.dll
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Local AI model weights and test media
+models/
+testingMedia/

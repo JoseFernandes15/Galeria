@@ -1492,3 +1492,32 @@ def test_worker_package_exports_part6_and_part7() -> None:
     assert worker.siglip_vision is vision_mod
     assert worker.ocr is ocr_mod
     assert worker.pipeline is pipeline_mod
+
+
+def test_ensure_cuda_dlls_loaded_redirects_stdout_and_runs_once(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[str] = []
+
+    class _FakeOrt:
+        @staticmethod
+        def preload_dlls() -> None:
+            print("ort preload noise")
+            calls.append("preload")
+
+    monkeypatch.setattr(vision_mod, "_TORCH_LIB_PREPARED", True)
+    monkeypatch.setattr(vision_mod, "_ORT_PRELOAD_DONE", False)
+
+    # Sem preload_dlls não bloqueia uma chamada posterior com ort real.
+    vision_mod.ensure_cuda_dlls_loaded(types.SimpleNamespace())
+    assert calls == []
+    assert vision_mod._ORT_PRELOAD_DONE is False
+
+    # Com preload_dlls, executa exatamente uma vez e redireciona stdout para stderr.
+    vision_mod.ensure_cuda_dlls_loaded(_FakeOrt)
+    vision_mod.ensure_cuda_dlls_loaded(_FakeOrt)
+    assert calls == ["preload"]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "ort preload noise" in captured.err

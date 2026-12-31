@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import gc
+import importlib.util
 import math
+import os
+import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -20,6 +26,15 @@ DEFAULT_VISION_BATCH_SIZE: int = 16
 CUDA_PROVIDER_OPTIONS: dict[str, str] = {"arena_extend_strategy": "kSameAsRequested"}
 
 _UNIT_NORM_TOLERANCE: float = 1e-4
+_CUDA_DLL_LOCK = threading.Lock()
+_TORCH_LIB_PREPARED: bool = False
+_ORT_PRELOAD_DONE: bool = False
+_CUDA_DLL_DIR_HANDLES: list[Any] = []
+_EXTRA_CUDA_DLLS: tuple[str, ...] = (
+    "nvrtc64_120_0.dll",
+    "nvrtc-builtins64_128.dll",
+    "nvJitLink_120_0.dll",
+)
 
 
 class VisionErrorCode(str, Enum):
@@ -87,6 +102,65 @@ class VisionEmbedder(Protocol):
     def encode_frames(self, frames_rgb: Sequence[np.ndarray]) -> np.ndarray: ...
 
     def close(self) -> None: ...
+
+
+def ensure_cuda_dlls_loaded(ort_module: Any | None = None) -> None:
+    """Prepara DLLs CUDA/cuDNN/NVRTC do PyTorch no PATH e chama ort.preload_dlls() uma vez por processo."""
+    global _TORCH_LIB_PREPARED, _ORT_PRELOAD_DONE
+    if _TORCH_LIB_PREPARED and _ORT_PRELOAD_DONE:
+        return
+    with _CUDA_DLL_LOCK:
+        torch_lib: Path | None = None
+        if not _TORCH_LIB_PREPARED:
+            if sys.platform == "win32":
+                try:
+                    spec = importlib.util.find_spec("torch")
+                    if spec is not None and spec.origin:
+                        candidate = Path(spec.origin).resolve().parent / "lib"
+                        if candidate.is_dir():
+                            torch_lib = candidate
+                except Exception:
+                    torch_lib = None
+
+                if torch_lib is not None:
+                    lib_str = str(torch_lib)
+                    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+                    if not any(
+                        os.path.normcase(p) == os.path.normcase(lib_str) for p in path_entries if p
+                    ):
+                        os.environ["PATH"] = (
+                            lib_str + os.pathsep + os.environ["PATH"]
+                            if os.environ.get("PATH")
+                            else lib_str
+                        )
+                    add_dll_dir = getattr(os, "add_dll_directory", None)
+                    if callable(add_dll_dir):
+                        try:
+                            _CUDA_DLL_DIR_HANDLES.append(add_dll_dir(lib_str))
+                        except OSError:
+                            pass
+            _TORCH_LIB_PREPARED = True
+
+        if not _ORT_PRELOAD_DONE:
+            if ort_module is None:
+                ort_module = sys.modules.get("onnxruntime")
+            preload = getattr(ort_module, "preload_dlls", None)
+            if callable(preload):
+                try:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        preload()
+                except Exception:
+                    pass
+                _ORT_PRELOAD_DONE = True
+
+        if torch_lib is not None:
+            for dll_name in _EXTRA_CUDA_DLLS:
+                dll_path = torch_lib / dll_name
+                if dll_path.is_file():
+                    try:
+                        ctypes.CDLL(str(dll_path))
+                    except OSError:
+                        pass
 
 
 def build_cuda_provider_list(
@@ -447,6 +521,9 @@ class SiglipVisionEncoder:
                 detail=str(exc),
             ) from exc
 
+        if self._config.use_cuda:
+            ensure_cuda_dlls_loaded(ort)
+
         if self._config.use_cuda and not self._config.allow_cpu_fallback:
             available = list(ort.get_available_providers())
             if "CUDAExecutionProvider" not in available:
@@ -460,8 +537,18 @@ class SiglipVisionEncoder:
             use_cuda=self._config.use_cuda,
             allow_cpu_fallback=self._config.allow_cpu_fallback,
         )
+        session_kwargs: dict[str, Any] = {"providers": providers}
+        # vision_model_fp16.onnx falha em CPUExecutionProvider com SimplifiedLayerNormFusion (ORT_ENABLE_ALL).
+        if not self._config.use_cuda:
+            so_cls = getattr(ort, "SessionOptions", None)
+            opt_level = getattr(getattr(ort, "GraphOptimizationLevel", None), "ORT_ENABLE_BASIC", None)
+            if callable(so_cls) and opt_level is not None:
+                sess_opts = so_cls()
+                sess_opts.graph_optimization_level = opt_level
+                session_kwargs["sess_options"] = sess_opts
+
         try:
-            session = ort.InferenceSession(str(model_path), providers=providers)
+            session = ort.InferenceSession(str(model_path), **session_kwargs)
         except Exception as exc:
             raise VisionError(
                 code=VisionErrorCode.INFERENCE_FAILED,

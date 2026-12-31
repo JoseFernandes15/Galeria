@@ -23,7 +23,8 @@ import numpy as np
 from .audio import AudioExcerptResult
 
 YAMNET_SAMPLE_RATE_HZ: int = 16_000
-YAMNET_MUSIC_CLASS_INDEX: int = 137
+# Em yamnet_class_map.csv (521 classes), índice 132 é "Music" (/m/04rlf); 137 é "Bass guitar".
+YAMNET_MUSIC_CLASS_INDEX: int = 132
 YAMNET_MIN_MUSIC_PROB: float = 0.25
 MUSIC_HTTP_BASE_INTERVAL_S: float = 3.0
 MUSIC_HTTP_MAX_JITTER_S: float = 0.75

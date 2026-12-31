@@ -17,6 +17,7 @@ from .siglip_vision import (
     CUDA_PROVIDER_OPTIONS,
     VisionError,
     build_cuda_provider_list,
+    ensure_cuda_dlls_loaded,
     l2_normalize_embeddings,
 )
 
@@ -754,6 +755,14 @@ class AntelopeV2FaceDetector:
         return str(model_dir), model_dir
 
     def _load_app(self, model_dir: Path) -> None:
+        if self._config.require_gpu or self._config.cuda_device_id >= 0:
+            try:
+                import onnxruntime as ort
+            except ImportError:
+                ort = None
+            if ort is not None:
+                ensure_cuda_dlls_loaded(ort)
+
         try:
             from insightface.app import FaceAnalysis
         except ImportError as exc:

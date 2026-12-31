@@ -1302,16 +1302,25 @@ mod tests {
     #[test]
     #[ignore]
     fn test_siglip2_onnx_int8_parity_against_pytorch_fp16() {
+        let repo_siglip_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|root| root.join("models").join("siglip2"));
         let model_path = std::env::var("GALERIA_SIGLIP_TEXT_ONNX")
+            .map(PathBuf::from)
+            .ok()
+            .or_else(|| repo_siglip_dir.as_ref().map(|d| d.join("siglip2_text_int8.onnx")))
             .expect("Definir variável de ambiente GALERIA_SIGLIP_TEXT_ONNX");
         let tokenizer_path = std::env::var("GALERIA_SIGLIP_TOKENIZER_JSON")
+            .map(PathBuf::from)
+            .ok()
+            .or_else(|| repo_siglip_dir.as_ref().map(|d| d.join("tokenizer.json")))
             .expect("Definir variável de ambiente GALERIA_SIGLIP_TOKENIZER_JSON");
         let parity_path = std::env::var("GALERIA_SIGLIP_PARITY_JSON")
             .expect("Definir variável de ambiente GALERIA_SIGLIP_PARITY_JSON");
 
         let encoder = SiglipTextEncoder::load(SiglipTextConfig {
-            model_path: PathBuf::from(model_path),
-            tokenizer_path: PathBuf::from(tokenizer_path),
+            model_path,
+            tokenizer_path,
             max_length: SIGLIP_TEXT_MAX_TOKENS,
             intra_threads: ORT_DEFAULT_INTRA_THREADS,
         })

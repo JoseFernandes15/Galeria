@@ -1029,6 +1029,20 @@ class MicroBatchPipeline:
                     del signature_encoder
                     gc.collect()
 
+            if (
+                self._options.run_siglip
+                and self._options.run_faces
+                and self._options.run_ocr
+            ):
+                for work in working_items:
+                    if (
+                        work.status == "ok"
+                        and work.item.run_ai
+                        and not work.skipped_long_video
+                        and work.ai_status == "ocr_done"
+                    ):
+                        work.ai_status = "completed"
+
             item_results = tuple(
                 PipelineItemResult(
                     media_id=work.item.media_id,

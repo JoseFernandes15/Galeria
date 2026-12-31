@@ -143,10 +143,22 @@ def _default_models_root(env: Mapping[str, str]) -> Path:
     explicit = _resolve_env_path(env, "GALERIA_MODELS_DIR")
     if explicit is not None:
         return explicit
+
     this_file = Path(__file__).resolve()
+    candidates: list[Path] = []
     if len(this_file.parents) >= 3 and this_file.parents[1].name == "src":
-        return this_file.parents[2] / "models"
-    return Path.cwd() / "models"
+        if len(this_file.parents) >= 4:
+            candidates.append(this_file.parents[3] / "models")
+        candidates.append(this_file.parents[2] / "models")
+    cwd = Path.cwd()
+    candidates.append(cwd / "models")
+    if cwd.parent != cwd:
+        candidates.append(cwd.parent / "models")
+
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
 
 
 def _first_existing_file(candidates: Sequence[Path]) -> Path | None:
@@ -200,6 +212,7 @@ class WorkerRuntimeConfig:
         if siglip_path is None:
             siglip_path = _first_existing_file(
                 (
+                    root / "siglip2" / "vision_model_fp16.onnx",
                     root / "siglip2" / "vision_model.onnx",
                     root / "siglip2" / "model.onnx",
                     root / "siglip2.onnx",
@@ -210,8 +223,8 @@ class WorkerRuntimeConfig:
         if face_dir is None:
             face_dir = _first_existing_dir(
                 (
-                    root / "insightface",
                     root / "antelopev2",
+                    root / "insightface",
                 )
             )
 
@@ -219,8 +232,8 @@ class WorkerRuntimeConfig:
         if yamnet_path is None:
             yamnet_path = _first_existing_file(
                 (
-                    root / "yamnet" / "yamnet.onnx",
                     root / "yamnet.onnx",
+                    root / "yamnet" / "yamnet.onnx",
                 )
             )
 
@@ -229,9 +242,19 @@ class WorkerRuntimeConfig:
         ocr_cls = _resolve_env_path(source, "GALERIA_OCR_CLS_MODEL_PATH")
         ocr_keys = _resolve_env_path(source, "GALERIA_OCR_REC_KEYS_PATH")
         if ocr_det is None:
-            ocr_det = _first_existing_file((root / "ocr" / "det.onnx",))
+            ocr_det = _first_existing_file(
+                (
+                    root / "ocr" / "PP-OCRv6_det_medium.onnx",
+                    root / "ocr" / "det.onnx",
+                )
+            )
         if ocr_rec is None:
-            ocr_rec = _first_existing_file((root / "ocr" / "rec.onnx",))
+            ocr_rec = _first_existing_file(
+                (
+                    root / "ocr" / "PP-OCRv6_rec_medium.onnx",
+                    root / "ocr" / "rec.onnx",
+                )
+            )
         if ocr_cls is None:
             ocr_cls = _first_existing_file((root / "ocr" / "cls.onnx",))
         if ocr_keys is None:

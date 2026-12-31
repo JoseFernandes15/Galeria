@@ -138,6 +138,8 @@ def test_yamnet_cpu_classifier_enforces_cpu_provider_and_aggregates_frames(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert YAMNET_MUSIC_CLASS_INDEX == 132
+
     missing = tmp_path / "missing_yamnet.onnx"
     with pytest.raises(MusicError) as exc_missing:
         YamnetCpuClassifier(YamnetConfig(model_path=missing))
@@ -733,6 +735,7 @@ def test_pipeline_runs_cpu_music_after_gpu_release_and_isolates_errors(
     assert "audio_signature" in stages_seen
 
     by_id = {it.media_id: it for it in result.items}
+    assert by_id[1].ai_status == "completed"
     assert by_id[1].music_status == "no_audio"
     assert by_id[1].music_signature_hex is None
 
@@ -741,10 +744,12 @@ def test_pipeline_runs_cpu_music_after_gpu_release_and_isolates_errors(
     assert by_id[2].music_status == "no_audio"
     assert by_id[2].music_signature_hex is None
 
+    assert by_id[3].ai_status == "completed"
     assert by_id[3].music_status == "signature_ready"
     assert by_id[3].music_signature_hex == "deadbeef"
     assert by_id[3].to_ipc_dict()["music_signature_hex"] == "deadbeef"
 
+    assert by_id[4].ai_status == "completed"
     assert by_id[4].music_status == "no_music"
     assert by_id[4].music_signature_hex is None
 
@@ -1475,3 +1480,35 @@ def test_worker_runtime_config_from_env_discovers_defaults_and_overrides(tmp_pat
     assert override_cfg.ocr_config is not None
     assert override_cfg.ocr_config.use_cuda is False
     assert override_cfg.ocr_config.allow_cpu_fallback is True
+
+    # Layout canónico da pasta models/ do repositório (vision_model_fp16, antelopev2, PP-OCRv6_*_medium, yamnet.onnx).
+    canonical_dir = tmp_path / "canonical_models"
+    (canonical_dir / "siglip2").mkdir(parents=True)
+    (canonical_dir / "siglip2" / "vision_model_fp16.onnx").write_bytes(b"s16")
+    (canonical_dir / "antelopev2").mkdir(parents=True)
+    (canonical_dir / "yamnet.onnx").write_bytes(b"y")
+    (canonical_dir / "ocr").mkdir(parents=True)
+    (canonical_dir / "ocr" / "PP-OCRv6_det_medium.onnx").write_bytes(b"d6")
+    (canonical_dir / "ocr" / "PP-OCRv6_rec_medium.onnx").write_bytes(b"r6")
+
+    canonical_cfg = WorkerRuntimeConfig.from_env(env={}, models_dir=canonical_dir)
+    assert canonical_cfg.siglip_model_path == canonical_dir / "siglip2" / "vision_model_fp16.onnx"
+    assert canonical_cfg.face_model_dir == canonical_dir / "antelopev2"
+    assert canonical_cfg.yamnet_model_path == canonical_dir / "yamnet.onnx"
+    assert canonical_cfg.ocr_config is not None
+    assert canonical_cfg.ocr_config.det_model_path == canonical_dir / "ocr" / "PP-OCRv6_det_medium.onnx"
+    assert canonical_cfg.ocr_config.rec_model_path == canonical_dir / "ocr" / "PP-OCRv6_rec_medium.onnx"
+
+
+def test_worker_runtime_config_discovers_repo_models_dir_when_present() -> None:
+    repo_models = Path(__file__).resolve().parents[2] / "models"
+    if not repo_models.is_dir():
+        pytest.skip("Pasta models/ não existe na raiz do repositório.")
+
+    cfg = WorkerRuntimeConfig.from_env(env={})
+    assert cfg.siglip_model_path == repo_models / "siglip2" / "vision_model_fp16.onnx"
+    assert cfg.face_model_dir == repo_models / "antelopev2"
+    assert cfg.yamnet_model_path == repo_models / "yamnet.onnx"
+    assert cfg.ocr_config is not None
+    assert cfg.ocr_config.det_model_path == repo_models / "ocr" / "PP-OCRv6_det_medium.onnx"
+    assert cfg.ocr_config.rec_model_path == repo_models / "ocr" / "PP-OCRv6_rec_medium.onnx"

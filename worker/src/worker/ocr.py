@@ -11,7 +11,7 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
-from .siglip_vision import CUDA_PROVIDER_OPTIONS
+from .siglip_vision import CUDA_PROVIDER_OPTIONS, ensure_cuda_dlls_loaded
 
 OCR_V6_SHORT_SIDE_PX: int = 736
 OCR_WHITE_PADDING_PX: int = 0
@@ -503,6 +503,8 @@ class RapidOcrV6Engine:
                     message="onnxruntime-gpu indisponível no ambiente para RapidOCR PP-OCRv6.",
                     detail=str(exc),
                 ) from exc
+
+            ensure_cuda_dlls_loaded(ort)
 
             if not config.allow_cpu_fallback:
                 available = list(ort.get_available_providers())
